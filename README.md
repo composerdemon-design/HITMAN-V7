@@ -6,13 +6,15 @@ NVIDIA RTX cards. It is built on
 [playablegames-peppa](https://github.com/Peppacodes/playablegames-peppa) and carries
 fixes from other VIctory forks (see [Credits](#credits)).
 
+**Current build: V7.1** (2026-12-02).
+
 - **No downloads:** there are no prebuilt programs here. You build it from this source.
 - **No game files:** nothing from the game is in this repository; you need your own dump.
 - **Readable launcher:** `Play-V7.cmd` is a plain text script. Read it before you run it.
 
 ## What you need
 
-- Windows 11 and an NVIDIA RTX card. V7 was tuned and measured on an RTX 5080; other
+- Windows 11 and an NVIDIA RTX card. V7.1 was tuned and measured on an RTX 5080; other
   cards are untested.
 - To build it: [Rust](https://rustup.rs) (rustup installs the version in
   `rust-toolchain.toml` by itself) and Visual Studio Build Tools with the C++ workload
@@ -51,11 +53,11 @@ What the launcher does:
 - **No kept pipeline library:** it clears the port's pipeline library folder at every
   start, because a kept library corrupted the picture in our tests (black staircase
   tiles in shadows).
-- **Settings:** it sets V7's tested switches. Any `VICTORY_...` variable you set
+- **Settings:** it sets V7.1's tested switches. Any `VICTORY_...` variable you set
   yourself wins over the launcher's.
 
 `Play-VIctory.cmd` and `scripts\play.ps1` are upstream launchers kept from
-playablegames-peppa (Series S); V7's settings are only in `Play-V7.cmd`.
+playablegames-peppa (Series S); V7.1's settings are only in `Play-V7.cmd`.
 
 ## Tips
 
@@ -65,7 +67,8 @@ playablegames-peppa (Series S); V7's settings are only in `Play-V7.cmd`.
 - Close RTSS and MSI Afterburner. With them open, our runs (frame generation 2x) were
   held at 71.4 ms (14 fps) 64-67 % of the time; with them closed, 1-2 %.
 - Keep NVIDIA Smooth Motion off when you use DLSS frame generation.
-- F3 toggles the port's own panel (RAM, VRAM, fps).
+- F3 steps the HUD through its views: off, play, benchmark and diagnostics
+  (`VICTORY_HUD=panel` brings back the older panel).
 - If the title's watchdog ends a run while frames are slow, set
   `$env:VICTORY_NO_WATCHDOG = '1'` before starting.
 - Ray tracing is off.
@@ -73,15 +76,33 @@ playablegames-peppa (Series S); V7's settings are only in `Play-V7.cmd`.
 ## Measured
 
 RTX 5080, Ryzen 7 5700X3D, 32 GB RAM, Windows 11; DLSS Quality, no frame generation;
-PresentMon over whole sessions (V7 7.4 minutes, V6 8 minutes), menus and loading included:
+PresentMon over whole sessions, menus and loading included. Each column is a separate
+session, not a side-by-side test:
 
-| | V7 | V6 (same PC, another session) |
-|---|---|---|
-| Average | 17.3 fps | 13.7 fps |
-| Median frame | 51.5 ms | 53.6 ms |
-| p95 | 110 ms | 160 ms |
-| p99 | 168 ms | 403 ms |
-| Crashes | 0 | 0 |
+| | V7.1 | V7 | V6 |
+|---|---|---|---|
+| Session | 12.6 min | 7.4 min | 8 min |
+| Average | 18.7 fps | 17.3 fps | 13.7 fps |
+| Median frame | 39.7 ms | 51.5 ms | 53.6 ms |
+| p95 | 116 ms | 110 ms | 160 ms |
+| p99 | 206 ms | 168 ms | 403 ms |
+
+## Known issues
+
+- Long frames: most frames over 250 ms are waits on the CPU side (the title's main
+  thread polling while our threads park). The cause isn't found yet.
+- Rare freezes of several seconds: creating a pipeline can get stuck in NVIDIA's shader
+  disk cache.
+
+## New in V7.1 (over V7)
+
+- The Hitman-X HUD with Off, Play, Benchmark and Diagnostics views (`VICTORY_HUD`,
+  F3), Play by default.
+- The optional finer refresh path (`VICTORY_TAKE_FINE=1`, still off by default) sends
+  its dirty ranges sorted and joined.
+- Diagnostics tools, all off unless set: heavy-list timing (`VICTORY_HEAVY_LISTS`),
+  buffer lock timing (`VICTORY_BUFFERS_TIMING`), PIX and Nsight markers
+  (`VICTORY_MARKERS`, `VICTORY_PIX`).
 
 ## New in V7 (over V6)
 

@@ -1,8 +1,8 @@
 @echo off
-rem HITMAN-V7 launcher for testers: V7's own settings (Series X profile, borderless 4K,
+rem HITMAN-V7 launcher for testers: V7.1's own settings (Series X profile, borderless 4K,
 rem DLSS Quality), with the port running under the process name GTAVI.exe, the name
 rem PortWatch's Lab records this build's game by.
-rem   Play-V7.cmd              DLSS Quality, no frame generation (how V7's figures were measured)
+rem   Play-V7.cmd              DLSS Quality, no frame generation (how V7.1's figures were measured)
 rem   Play-V7.cmd fg           DLSS Quality and frame generation 2x with Reflex
 rem   Play-V7.cmd nodlss       no DLSS and no frame generation (no Streamline needed)
 rem   Play-V7.cmd precompile   translate every shader into the cache ahead of time, then exit
@@ -99,7 +99,9 @@ if not defined VICTORY_DYNAMIC_SLOTS set "VICTORY_DYNAMIC_SLOTS=500000"
 if not defined VICTORY_FETCH_CHECK set "VICTORY_FETCH_CHECK=1"
 if not defined VICTORY_INDIRECT_WIDE set "VICTORY_INDIRECT_WIDE=nvidia"
 if not defined VICTORY_SEND_OWN_COPIED set "VICTORY_SEND_OWN_COPIED=1"
-rem F3 toggles the port's own panel (RAM, VRAM, fps).
+rem The Hitman-X HUD in its Play view; F3 steps through off, play, benchmark and diagnostics.
+rem (VICTORY_HUD=panel brings back the older panel.)
+if not defined VICTORY_HUD set "VICTORY_HUD=play"
 if not defined VICTORY_PANEL set "VICTORY_PANEL=1"
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
 
@@ -127,6 +129,6 @@ if /i "%mode%"=="fg" if not defined VICTORY_FRAMEGEN set "VICTORY_FRAMEGEN=1"
 if /i "%mode%"=="fg" if not defined VICTORY_FRAMEGEN_X set "VICTORY_FRAMEGEN_X=2"
 :dlss_done
 
-echo Starting "%title%" as GTAVI.exe: Series X, %mode%.
+echo Starting "%title%" as GTAVI.exe: V7.1, Series X, %mode%.
 "%runner%" run "%title%" --console series-x --execute
 exit /b %errorlevel%
