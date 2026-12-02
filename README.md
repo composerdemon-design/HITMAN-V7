@@ -46,6 +46,7 @@ $env:VICTORY_STREAMLINE_DIR = 'C:\sdk\Streamline\bin\x64'  # optional, for DLSS
 | `Play-V7.cmd nodlss` | Runs without DLSS (no Streamline needed) |
 | `Play-V7.cmd precompile` | Translates every shader into the cache, then exits. Run it once, and again after you update |
 | `Play-V7.cmd nowarmup` | Starts without the pipeline warm-up list (`early-keys.txt`), as V7.1 before |
+| `Play-V7.cmd nopanel` | Starts without the startup panel |
 
 What the launcher does:
 
@@ -60,6 +61,15 @@ What the launcher does:
 - **Warm-up:** the pipelines listed in `early-keys.txt` are made while the title starts,
   instead of at their first draw. Only the keys are kept, never compiled pipelines.
   `nowarmup` turns this off.
+- **Startup panel:** a HITMAN-X window (`tools\startup-panel.ps1`, plain text) shows the
+  warm-up while the game starts.
+  - It shows "Preparing shaders..." until the game has read its list, then the
+    percentage and how many listed pipelines are ready.
+  - It closes when they are all ready, or when the warm-up has gone quiet with the game
+    on screen.
+  - The game never waits for it. Hide or Esc closes it.
+  - The game reports progress through one line in a temporary file
+    (`VICTORY_STARTUP_PROGRESS`).
 - **Settings:** it sets V7.1's tested switches. Any `VICTORY_...` variable you set
   yourself wins over the launcher's.
 

@@ -7,6 +7,29 @@ HITMAN-V7 is a fork of VIctory for NVIDIA RTX cards (see README.md).
 - "Off unless set" means the switch changes nothing until you set it.
 - Figures come from an RTX 5080 at 4K output with DLSS Quality and no frame generation, unless a line says otherwise.
 
+## V7.1 + warm-up, startup panel (2026-12-03)
+
+### Added
+- **The HITMAN-X startup panel** (`tools\startup-panel.ps1`), started by `Play-V7.cmd`. Turn it off with
+  `Play-V7.cmd nopanel`.
+- **What it shows:**
+  - "Preparing shaders..." with a moving bar until the total is known;
+  - then the integer percentage and "ready / total pipelines ready";
+  - only listed pipelines that have a host pipeline count as ready, cache hits included. A started pipeline is not a
+    ready one. Failures are shown apart.
+- **When it closes:**
+  - when every listed pipeline is ready or failed;
+  - when the warm-up has gone quiet with the game showing frames (the rest are made in the game);
+  - after 3 minutes at the latest;
+  - at once without a list.
+  - If the game ends first, it says so with the exit code.
+- **The game's side** (`VICTORY_STARTUP_PROGRESS=<file>`, off unless set):
+  - one line, replaced at most every 100 ms: total, started, ready, failed, frames, idle time;
+  - each key is counted once;
+  - nothing changes in the game when the switch is unset.
+- **Tests:** `tools\startup-panel.test.ps1` runs the panel against mocked progress in nine cases: cached, zero-work,
+  partial, failed, early exit, another run's file, nothing matched, stuck, and a game that never starts.
+
 ## V7.1 + warm-up (2026-12-03)
 
 ### Added

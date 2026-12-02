@@ -797,10 +797,17 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
             from = %own.as_ref().map_or_else(|| "the pipelines folder".to_owned(), |f| f.display().to_string()),
             "title pipelines to start early"
         );
+        crate::startup::listed(set.len());
         let _ = LISTED.set(set.clone());
         *used = Some(set);
     }
     used
+}
+
+/// Whether `key` was on the list the run started with, without reading the
+/// list (false until it was read).
+pub(crate) fn on_start_list(key: &str) -> bool {
+    LISTED.get().is_some_and(|s| s.contains(key))
 }
 
 /// Whether `key` was on the list the run started with.

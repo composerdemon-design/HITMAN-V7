@@ -11212,6 +11212,7 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         pix_poll();
+        crate::startup::presented();
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {

@@ -7,12 +7,14 @@ rem   Play-V7.cmd fg           DLSS Quality and frame generation 2x with Reflex
 rem   Play-V7.cmd nodlss       no DLSS and no frame generation (no Streamline needed)
 rem   Play-V7.cmd precompile   translate every shader into the cache ahead of time, then exit
 rem   Play-V7.cmd nowarmup     without the pipeline warm-up list (early-keys.txt), as V7.1 before
+rem   Play-V7.cmd nopanel      without the startup panel (tools\startup-panel.ps1)
 rem A VICTORY_... setting you set yourself before starting wins over the ones below.
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
 set "mode=dlss"
 set "precompile="
 set "warmup=1"
+set "panel=1"
 :args
 if "%~1"=="" goto args_done
 if /i "%~1"=="fg" (
@@ -23,8 +25,10 @@ if /i "%~1"=="fg" (
   set "precompile=1"
 ) else if /i "%~1"=="nowarmup" (
   set "warmup="
+) else if /i "%~1"=="nopanel" (
+  set "panel="
 ) else (
-  echo Usage: Play-V7.cmd [fg ^| nodlss] [precompile] [nowarmup] 1>&2
+  echo Usage: Play-V7.cmd [fg ^| nodlss] [precompile] [nowarmup] [nopanel] 1>&2
   exit /b 2
 )
 shift
@@ -137,6 +141,17 @@ if not defined VICTORY_REFLEX_REPORT set "VICTORY_REFLEX_REPORT=1"
 if /i "%mode%"=="fg" if not defined VICTORY_FRAMEGEN set "VICTORY_FRAMEGEN=1"
 if /i "%mode%"=="fg" if not defined VICTORY_FRAMEGEN_X set "VICTORY_FRAMEGEN_X=2"
 :dlss_done
+
+rem The startup panel (tools\startup-panel.ps1): its own window, started just before the game,
+rem shows the warm-up from the progress line the game keeps in VICTORY_STARTUP_PROGRESS
+rem (one file per start). The game never waits for it; Hide or Esc closes it.
+if not defined panel goto panel_done
+if not exist "%~dp0tools\startup-panel.ps1" goto panel_done
+if not exist "%TEMP%\HITMAN-V7" mkdir "%TEMP%\HITMAN-V7"
+del /q "%TEMP%\HITMAN-V7\startup-*.txt" "%TEMP%\HITMAN-V7\startup-*.tmp" 2>nul
+set "VICTORY_STARTUP_PROGRESS=%TEMP%\HITMAN-V7\startup-%RANDOM%%RANDOM%.txt"
+start "" powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0tools\startup-panel.ps1" -Progress "%VICTORY_STARTUP_PROGRESS%"
+:panel_done
 
 echo Starting "%title%" as GTAVI.exe: V7.1 + warm-up, Series X, %mode%.
 "%runner%" run "%title%" --console series-x --execute

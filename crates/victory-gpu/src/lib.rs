@@ -84,6 +84,7 @@ mod quiet;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+mod startup;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]

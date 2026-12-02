@@ -210,6 +210,9 @@ impl Pending {
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+            if super::library::on_start_list(&self.key) {
+                crate::startup::finished(&self.key, made.is_some());
+            }
             made
         });
         let (lock, done) = &DONE;
@@ -431,6 +434,9 @@ pub(crate) fn early(p: &Arc<Pending>) {
     }
     if !p.shaders.is_empty() && (p.scene_input || p.character || super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
+        if super::library::on_start_list(&p.key) {
+            crate::startup::started(&p.key);
+        }
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
 }
