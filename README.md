@@ -8,7 +8,10 @@ fixes from other VIctory forks (see [Credits](#credits)).
 
 **Current build: V7.1 + warm-up** (2026-12-03). What changed in each version: [CHANGELOG.md](CHANGELOG.md).
 
-- **No downloads:** there are no prebuilt programs here. You build it from this source.
+- **Build it or download it:** the source builds as below. Each release on the
+  [Releases](https://github.com/composerdemon-design/HITMAN-V7/releases) page also
+  carries the program built from that exact snapshot (`victory.exe`), with its SHA-256
+  in the release notes. Put it at `target\release\victory.exe` and `Play-V7.cmd` uses it.
 - **No game files:** nothing from the game is in this repository; you need your own dump.
 - **Readable launcher:** `Play-V7.cmd` is a plain text script. Read it before you run it.
 
