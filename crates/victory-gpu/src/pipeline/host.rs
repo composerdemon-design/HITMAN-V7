@@ -1319,6 +1319,519 @@ mod tests {
         );
     }
 
+    /// The floor of an indirect mesh draw on the host GPU (2026-12-03): the
+    /// heavy lists take 2.5-6.7 us of card time a mesh execution, and 99 %
+    /// of them read arguments clamped in batches (the clamp-path count of
+    /// fb52989e), so what is left is the execution itself or the title's
+    /// shaders. A frame of 3,200 one-group mesh draws of a tiny triangle,
+    /// recorded: as direct `DispatchMesh`; as one-record `ExecuteIndirect`
+    /// (as the translation records each); the same with the root constants
+    /// and two root views sent again before each (as `crate::draw`'s `bind`
+    /// does); the same with the pipeline switched every 10 draws (the heavy
+    /// lists run about 60 pipelines over about 600 executions); and as one
+    /// `ExecuteIndirect` of all 3,200 records. Ignored by default; run it with
+    /// `cargo test --profile diag -p victory-gpu --features diagnostics --lib
+    /// bench_indirect_mesh_floor -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark; see its notes"]
+    fn bench_indirect_mesh_floor() {
+        const DRAWS: u32 = 3200;
+        const STEP: u32 = 32;
+        const RUNS: usize = 9;
+        const TINY: &str = "struct V { float4 p : SV_Position; };
+            [outputtopology(\"triangle\")] [numthreads(1, 1, 1)]
+            void main(out vertices V v[3], out indices uint3 t[1]) {
+                SetMeshOutputCounts(3, 1);
+                v[0].p = float4(-0.5, -0.5, 0.5, 1);
+                v[1].p = float4(-0.49, -0.5, 0.5, 1);
+                v[2].p = float4(-0.5, -0.49, 0.5, 1);
+                t[0] = uint3(0, 1, 2);
+            }";
+        const PS2: &str = "float4 main() : SV_Target { return float4(0.5, 0.25, 1, 1); }";
+        let Some(host) = host() else {
+            eprintln!("no host GPU");
+            return;
+        };
+        if !host.mesh_shaders() {
+            eprintln!("no host mesh shader support; skipped");
+            return;
+        }
+        let Some(dxc) = dxc() else {
+            eprintln!("no PC dxc.exe; skipped");
+            return;
+        };
+        let device = &host.device;
+        let dir = tempfile::tempdir().unwrap();
+        let ms = compile(&dxc, dir.path(), TINY, "ms_6_5");
+        let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
+        let ps2 = compile(&dxc, dir.path(), PS2, "ps_6_5");
+        // Root constants (4 words) and two root views, none read: what is
+        // sent again before each execution.
+        let params = [
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 4 },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 1, RegisterSpace: 0, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 0, RegisterSpace: 0, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let (root, _) = root_signature(device, &params, &[], false).unwrap();
+        let mut g = GraphicsState::default();
+        g.depth.DepthEnable = false.into();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        let psos = [
+            mesh_pipeline(device, &root, code(&ms), code(&ps), &g, false, "bench mesh 1").unwrap(),
+            mesh_pipeline(device, &root, code(&ms), code(&ps2), &g, false, "bench mesh 2").unwrap(),
+        ];
+        // SAFETY: plain D3D12 object creation and recording with valid
+        // descriptions; every object outlives the lists that use it, and
+        // each list has finished (fence) before it is reset.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            list.Close().unwrap();
+            let l6: ID3D12GraphicsCommandList6 = windows::core::Interface::cast(&list).unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None).unwrap();
+            let frequency = queue.GetTimestampFrequency().unwrap() as f64;
+            let mut target: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: 256,
+                        Height: 256,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    None,
+                    &mut target,
+                )
+                .unwrap();
+            let target = target.unwrap();
+            let rtvs: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() })
+                .unwrap();
+            let rtv = rtvs.GetCPUDescriptorHandleForHeapStart();
+            device.CreateRenderTargetView(&target, None, rtv);
+            // Records of one group, 32 bytes apart, copied to the card's
+            // memory each frame (as the clamp leaves them there).
+            let bytes = u64::from(DRAWS * STEP);
+            let (src, src_ptr) = host.shared_buffer(bytes).unwrap();
+            for i in 0..DRAWS as usize {
+                let words = [1u32, 1, 1];
+                std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), src_ptr.add(i * STEP as usize), 12);
+            }
+            let args = host.uav_buffer(bytes).unwrap();
+            let views = host.uav_buffer(64 << 10).unwrap();
+            let views_at = views.GetGPUVirtualAddress();
+            let signature = {
+                let arg = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, ..Default::default() };
+                let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: STEP, NumArgumentDescs: 1, pArgumentDescs: &arg, NodeMask: 0 };
+                let mut sig: Option<ID3D12CommandSignature> = None;
+                device.CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut sig).unwrap();
+                sig.unwrap()
+            };
+            let mut stamps: Option<ID3D12QueryHeap> = None;
+            device
+                .CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut stamps)
+                .unwrap();
+            let stamps = stamps.unwrap();
+            let mut back: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: 16,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut back,
+                )
+                .unwrap();
+            let back = back.unwrap();
+            let mut submitted = 0u64;
+
+            // Case: 0 direct, 1 indirect, 2 + root re-sends, 3 + pipeline
+            // every 10, 4 all in one call. GPU ms between the stamps, CPU ms
+            // recording.
+            let mut frame = |case: u32| -> [f64; 2] {
+                allocator.Reset().unwrap();
+                list.Reset(&allocator, None).unwrap();
+                list.CopyBufferRegion(&args, 0, &src, 0, bytes);
+                list.ResourceBarrier(&[crate::host::transition(&args, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)]);
+                list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                list.RSSetViewports(&[D3D12_VIEWPORT { Width: 256.0, Height: 256.0, MaxDepth: 1.0, ..Default::default() }]);
+                list.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: 256, bottom: 256 }]);
+                list.SetGraphicsRootSignature(&root);
+                list.SetGraphicsRoot32BitConstants(0, 4, [0u32; 4].as_ptr().cast(), 0);
+                list.SetGraphicsRootConstantBufferView(1, views_at);
+                list.SetGraphicsRootShaderResourceView(2, views_at);
+                list.SetPipelineState(&psos[0]);
+                let recording = std::time::Instant::now();
+                list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                if case == 4 {
+                    list.ExecuteIndirect(&signature, DRAWS, &args, 0, None, 0);
+                } else {
+                    for k in 0..DRAWS {
+                        if case == 3 && k % 10 == 0 {
+                            list.SetPipelineState(&psos[(k / 10 % 2) as usize]);
+                        }
+                        if case >= 2 {
+                            let user = [k, 1, 2, 3];
+                            list.SetGraphicsRoot32BitConstants(0, 4, user.as_ptr().cast(), 0);
+                            list.SetGraphicsRootConstantBufferView(1, views_at + u64::from(k % 64) * 256);
+                            list.SetGraphicsRootShaderResourceView(2, views_at + u64::from(k % 64) * 256);
+                        }
+                        if case == 0 {
+                            l6.DispatchMesh(1, 1, 1);
+                        } else {
+                            list.ExecuteIndirect(&signature, 1, &args, u64::from(k * STEP), None, 0);
+                        }
+                    }
+                }
+                list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                let recorded = recording.elapsed().as_secs_f64() * 1e3;
+                list.ResolveQueryData(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &back, 0);
+                list.ResourceBarrier(&[crate::host::transition(&args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON)]);
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast::<ID3D12CommandList>(&list).unwrap())]);
+                submitted += 1;
+                queue.Signal(&fence, submitted).unwrap();
+                fence.SetEventOnCompletion(submitted, event).unwrap();
+                windows::Win32::System::Threading::WaitForSingleObject(event, windows::Win32::System::Threading::INFINITE);
+                let mut data = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut data)).unwrap();
+                let t = std::slice::from_raw_parts(data.cast::<u64>(), 2);
+                let gpu = t[1].saturating_sub(t[0]) as f64 / frequency * 1e3;
+                back.Unmap(0, None);
+                [gpu, recorded]
+            };
+            let names = [
+                "direct DispatchMesh",
+                "indirect, one record each",
+                "+ root re-sends",
+                "+ pipeline every 10",
+                "indirect, all in one call",
+            ];
+            for case in 0..names.len() as u32 {
+                frame(case);
+            }
+            let mut times: Vec<Vec<[f64; 2]>> = vec![Vec::new(); names.len()];
+            for _ in 0..RUNS {
+                for (case, t) in times.iter_mut().enumerate() {
+                    t.push(frame(case as u32));
+                }
+            }
+            let median = |v: &[[f64; 2]], k: usize| {
+                let mut x: Vec<f64> = v.iter().map(|t| t[k]).collect();
+                x.sort_by(f64::total_cmp);
+                x[x.len() / 2]
+            };
+            eprintln!("indirect mesh floor: {DRAWS} one-group mesh draws a frame, medians of {RUNS} frames");
+            for (name, t) in names.iter().zip(&times) {
+                let gpu = median(t, 0);
+                eprintln!(
+                    "  {name:<27} GPU {gpu:7.3} ms ({:5.2} us a draw), recording {:6.2} ms",
+                    gpu * 1e3 / f64::from(DRAWS),
+                    median(t, 1)
+                );
+            }
+        }
+    }
+
+    /// What a host list boundary costs the card (2026-12-03): the light
+    /// lists' card time grows 76 us with every list (59 five-second windows
+    /// of the clamp-path run, r 0.99), about 500 lists a frame. A frame of
+    /// 2,000 tiny mesh draws: in one list; in 500 lists of 4 (each setting
+    /// its heaps, root signature, targets and pipeline, as every host list
+    /// must) in one submission; the same in 10 submissions; with two
+    /// timestamps and a resolve a list (`VICTORY_HEAVY_LISTS`); and with a
+    /// transition of the target away and back at each list's start (as a
+    /// prelude's state changes); then the last two with draws of about
+    /// half the target each (a list's work about that of a light list), where
+    /// the transition makes each list wait for the one before to finish.
+    /// Ignored by default; run it with `cargo test
+    /// --profile diag -p victory-gpu --features diagnostics --lib
+    /// bench_list_boundaries -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark; see its notes"]
+    fn bench_list_boundaries() {
+        const LISTS: usize = 500;
+        const EACH: u32 = 4;
+        const RUNS: usize = 9;
+        const TINY: &str = "struct V { float4 p : SV_Position; };
+            [outputtopology(\"triangle\")] [numthreads(1, 1, 1)]
+            void main(out vertices V v[3], out indices uint3 t[1]) {
+                SetMeshOutputCounts(3, 1);
+                v[0].p = float4(-0.5, -0.5, 0.5, 1);
+                v[1].p = float4(-0.49, -0.5, 0.5, 1);
+                v[2].p = float4(-0.5, -0.49, 0.5, 1);
+                t[0] = uint3(0, 1, 2);
+            }";
+        let Some(host) = host() else {
+            eprintln!("no host GPU");
+            return;
+        };
+        if !host.mesh_shaders() {
+            eprintln!("no host mesh shader support; skipped");
+            return;
+        }
+        let Some(dxc) = dxc() else {
+            eprintln!("no PC dxc.exe; skipped");
+            return;
+        };
+        let device = &host.device;
+        let dir = tempfile::tempdir().unwrap();
+        let ms = compile(&dxc, dir.path(), TINY, "ms_6_5");
+        let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
+        let (root, _) = root_signature(device, &[], &[], false).unwrap();
+        let mut g = GraphicsState::default();
+        g.depth.DepthEnable = false.into();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        let pso = mesh_pipeline(device, &root, code(&ms), code(&ps), &g, false, "bench lists").unwrap();
+        let big_ms = compile(
+            &dxc,
+            dir.path(),
+            &TINY.replace("float4(-0.49, -0.5", "float4(1, -0.5").replace("float4(-0.5, -0.49", "float4(-0.5, 1"),
+            "ms_6_5",
+        );
+        let big = mesh_pipeline(device, &root, code(&big_ms), code(&ps), &g, false, "bench lists big").unwrap();
+        // SAFETY: plain D3D12 object creation and recording with valid
+        // descriptions; every object outlives the lists that use it, and
+        // the lists have finished (fence) before they are reset.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let mut lists = Vec::new();
+            for _ in 0..LISTS + 2 {
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+                list.Close().unwrap();
+                lists.push((allocator, list));
+            }
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None).unwrap();
+            let frequency = queue.GetTimestampFrequency().unwrap() as f64;
+            let mut target: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: 1024,
+                        Height: 1024,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    None,
+                    &mut target,
+                )
+                .unwrap();
+            let target = target.unwrap();
+            let rtvs: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() })
+                .unwrap();
+            let rtv = rtvs.GetCPUDescriptorHandleForHeapStart();
+            device.CreateRenderTargetView(&target, None, rtv);
+            let views: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1024,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .unwrap();
+            let count = 2 + 2 * LISTS as u32;
+            let mut stamps: Option<ID3D12QueryHeap> = None;
+            device
+                .CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: count, NodeMask: 0 }, &mut stamps)
+                .unwrap();
+            let stamps = stamps.unwrap();
+            let mut back: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: u64::from(count) * 8,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut back,
+                )
+                .unwrap();
+            let back = back.unwrap();
+            let mut submitted = 0u64;
+            let state = |list: &ID3D12GraphicsCommandList, pso: &ID3D12PipelineState| {
+                list.SetDescriptorHeaps(&[Some(views.clone())]);
+                list.SetGraphicsRootSignature(&root);
+                list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                list.RSSetViewports(&[D3D12_VIEWPORT { Width: 1024.0, Height: 1024.0, MaxDepth: 1.0, ..Default::default() }]);
+                list.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: 1024, bottom: 1024 }]);
+                list.SetPipelineState(pso);
+            };
+            let draw = |list: &ID3D12GraphicsCommandList, n: u32| {
+                let l6: ID3D12GraphicsCommandList6 = windows::core::Interface::cast(list).unwrap();
+                for _ in 0..n {
+                    l6.DispatchMesh(1, 1, 1);
+                }
+            };
+
+            // Case: 0 one list, 1 lists in one submission, 2 in 10
+            // submissions, 3 + timestamps a list, 4 + a transition away and
+            // back at each list's start. GPU ms from the first stamp to the last.
+            let mut frame = |case: u32| -> f64 {
+                for (allocator, list) in &lists {
+                    allocator.Reset().unwrap();
+                    list.Reset(allocator, None).unwrap();
+                }
+                let (first, last) = (&lists[0].1, &lists[LISTS + 1].1);
+                first.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                let used = if case == 0 {
+                    state(first, &pso);
+                    draw(first, LISTS as u32 * EACH);
+                    0
+                } else {
+                    for (i, (_, list)) in lists[1..=LISTS].iter().enumerate() {
+                        if case == 3 {
+                            list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 2 + 2 * i as u32);
+                        }
+                        if case == 4 || case == 6 {
+                            list.ResourceBarrier(&[crate::host::transition(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+                            list.ResourceBarrier(&[crate::host::transition(&target, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                        }
+                        state(list, if case >= 5 { &big } else { &pso });
+                        draw(list, EACH);
+                        if case == 3 {
+                            list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 3 + 2 * i as u32);
+                            list.ResolveQueryData(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 2 + 2 * i as u32, 2, &back, 16 + 16 * i as u64);
+                        }
+                    }
+                    LISTS
+                };
+                last.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                last.ResolveQueryData(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &back, 0);
+                for (_, list) in &lists {
+                    list.Close().unwrap();
+                }
+                let all: Vec<Option<ID3D12CommandList>> = std::iter::once(&lists[0].1)
+                    .chain(lists[1..=used].iter().map(|(_, l)| l))
+                    .chain(std::iter::once(&lists[LISTS + 1].1))
+                    .map(|l| Some(windows::core::Interface::cast::<ID3D12CommandList>(l).unwrap()))
+                    .collect();
+                if case == 2 {
+                    for part in all.chunks(all.len().div_ceil(10)) {
+                        queue.ExecuteCommandLists(part);
+                    }
+                } else {
+                    queue.ExecuteCommandLists(&all);
+                }
+                submitted += 1;
+                queue.Signal(&fence, submitted).unwrap();
+                fence.SetEventOnCompletion(submitted, event).unwrap();
+                windows::Win32::System::Threading::WaitForSingleObject(event, windows::Win32::System::Threading::INFINITE);
+                let mut data = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut data)).unwrap();
+                let t = std::slice::from_raw_parts(data.cast::<u64>(), 2);
+                let gpu = t[1].saturating_sub(t[0]) as f64 / frequency * 1e3;
+                back.Unmap(0, None);
+                gpu
+            };
+            let names = [
+                "one list",
+                "500 lists, one submission",
+                "500 lists, 10 submissions",
+                "+ 2 timestamps a list",
+                "+ a transition at each start",
+                "500 lists, half-target draws",
+                "+ a transition, half-target",
+            ];
+            for case in 0..names.len() as u32 {
+                frame(case);
+            }
+            let mut times: Vec<Vec<f64>> = vec![Vec::new(); names.len()];
+            for _ in 0..RUNS {
+                for (case, t) in times.iter_mut().enumerate() {
+                    t.push(frame(case as u32));
+                }
+            }
+            eprintln!("list boundaries: {} tiny mesh draws a frame, medians of {RUNS} frames", LISTS as u32 * EACH);
+            let one = {
+                let mut x = times[0].clone();
+                x.sort_by(f64::total_cmp);
+                x[x.len() / 2]
+            };
+            let mut medians = Vec::new();
+            for (name, t) in names.iter().zip(&times) {
+                let mut x = t.clone();
+                x.sort_by(f64::total_cmp);
+                let gpu = x[x.len() / 2];
+                medians.push(gpu);
+                eprintln!(
+                    "  {name:<29} GPU {gpu:7.3} ms ({:+6.2} us a list against one list)",
+                    (gpu - one) * 1e3 / LISTS as f64
+                );
+            }
+            eprintln!(
+                "  a transition with work in flight: {:+.2} us a list ({:.1} us of work a list)",
+                (medians[6] - medians[5]) * 1e3 / LISTS as f64,
+                medians[5] * 1e3 / LISTS as f64
+            );
+        }
+    }
+
     fn targets(formats: &[DXGI_FORMAT]) -> D3D12_RT_FORMAT_ARRAY {
         let mut t = D3D12_RT_FORMAT_ARRAY {
             NumRenderTargets: formats.len() as u32,

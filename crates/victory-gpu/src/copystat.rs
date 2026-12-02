@@ -238,6 +238,66 @@ pub(crate) fn command_took(op: &str, ms: f64) {
     e.2 = e.2.max(us);
 }
 
+/// LOCAL: with `VICTORY_GPU_SAMPLE` (`crate::host::sampling_frame`): the
+/// commands' time on the card in the sampled frames since the start, by
+/// what they ran, as [`COMMANDS_BY_WORK`]; and the commands read since the
+/// last line (a line is written only when there are new ones).
+static SAMPLED_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex::new(None);
+static SAMPLED_NEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A command of a sampled frame took `ms` on the card (read when its list
+/// was reset, after its submission had run).
+pub(crate) fn command_sampled(op: &str, ms: f64) {
+    let us = (ms * 1e3) as u64;
+    let mut by = SAMPLED_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
+    let e = by.get_or_insert_with(HashMap::new).entry(command_key(op)).or_insert((0, 0, 0));
+    e.0 += 1;
+    e.1 += us;
+    e.2 = e.2.max(us);
+    SAMPLED_NEW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The sampled frames' sums, per sampled frame, the heaviest 30 (with the
+/// frame line, when new ones were read).
+fn sampled_line() {
+    if SAMPLED_NEW.swap(0, std::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
+    let frames = crate::host::SAMPLED_FRAMES.load(std::sync::atomic::Ordering::Relaxed).max(1) as f64;
+    let by = SAMPLED_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(by) = by.as_ref() else {
+        return;
+    };
+    let mut by: Vec<_> = by.iter().collect();
+    by.sort_by_key(|&(_, &(_, us, _))| std::cmp::Reverse(us));
+    let mut kinds: Vec<(String, u64, u64)> = Vec::new();
+    for &(what, &(n, us, _)) in &by {
+        let word = what.split(' ').next().unwrap_or("").to_owned();
+        match kinds.iter_mut().find(|k| k.0 == word) {
+            Some(k) => (k.1, k.2) = (k.1 + n, k.2 + us),
+            None => kinds.push((word, n, us)),
+        }
+    }
+    kinds.sort_by_key(|k| std::cmp::Reverse(k.2));
+    let all: u64 = kinds.iter().map(|k| k.2).sum();
+    let text: Vec<String> =
+        kinds.iter().map(|(word, n, us)| format!("{word} {:.1} ms in {:.0}", *us as f64 / 1e3 / frames, *n as f64 / frames)).collect();
+    tracing::info!(
+        "  the card's time by command (sampled frames, VICTORY_GPU_SAMPLE): {frames:.0} frames since the start, {} kinds, {:.1} ms a sampled frame; by first word: {}",
+        by.len(),
+        all as f64 / 1e3 / frames,
+        text.join(", ")
+    );
+    for (what, &(n, us, longest)) in by.into_iter().take(30) {
+        tracing::info!(
+            "  the card's time by command (sampled frames): {:.2} ms a frame in {:.1} commands a frame, the longest {:.2} ms: {what}",
+            us as f64 / 1e3 / frames,
+            n as f64 / frames,
+            longest as f64 / 1e3
+        );
+    }
+}
+
 /// What a command's note is summed under: its pipeline (`[compute ...]`,
 /// `[mesh ..., pixel ...]`) with the command's first word, or without a
 /// pipeline its first two words.
@@ -1431,6 +1491,7 @@ pub(crate) fn log(frames: f64) {
             longest as f64 / 1e3
         );
     }
+    sampled_line();
     tracing::info!(
         "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
          for its barriers on buffers; {:.0} indirect commands bounded (a dispatch of ours between two \

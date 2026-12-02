@@ -446,6 +446,10 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// Why the last batch ended, for counting clamp paths
+    /// (`crate::host::heavy`): 0 none yet, 1 another host list, 2 a
+    /// storing draw, 3 a copy, 4 writes, 5 full, 6 another source.
+    batch_end: u8,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -4235,7 +4239,14 @@ impl State {
     fn buffers_written(&mut self) {
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
-            batch => *batch = None,
+            _ => self.end_batch(4),
+        }
+    }
+
+    /// Ends the open batch, if any, for the reason `why` ([`State::batch_end`]).
+    fn end_batch(&mut self, why: u8) {
+        if self.batch.take().is_some() {
+            self.batch_end = why;
         }
     }
 
@@ -4243,38 +4254,38 @@ impl State {
     /// if its shaders can store to buffers).
     fn drew(&mut self, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
-            self.batch = None;
+            self.end_batch(2);
         }
     }
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
         self.window = None;
-        self.batch = None;
+        self.end_batch(3);
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
         if self.batch.as_ref().is_some_and(|b| b.wrote) {
-            self.batch = None;
+            self.end_batch(4);
         }
     }
 
     /// Where the clamped record of `kind` at `arguments` of the copy `args`
-    /// is, from the open batch or a new one ([`batches`]). `None` if it
-    /// cannot be clamped in one.
+    /// is, from the open batch or a new one ([`batches`]), and its clamp path
+    /// (`crate::host::heavy::PATH_NAMES`). `None` if it cannot be clamped in one.
     fn batched(
         &mut self,
         list: &HostList,
         args: &std::sync::Arc<crate::shadow::Shadow>,
         arguments: u64,
         kind: u32,
-    ) -> Option<(ID3D12Resource, u64)> {
+    ) -> Option<(ID3D12Resource, u64, usize)> {
         const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
         // Another host list, or this one after its reset ([`windows`]).
         if list.first_use(BATCH_USE) {
-            self.batch = None;
+            self.end_batch(1);
         }
         // A draw after dispatches waits for them.
         if kind != DISPATCH {
@@ -4284,15 +4295,19 @@ impl State {
         if let Some(b) = &mut self.batch
             && let Some(at) = b.table.place(id, offset, kind)
         {
-            return Some((b.scratch.clone(), at));
+            return Some((b.scratch.clone(), at, 0));
         }
-        self.batch = None;
+        #[cfg(feature = "diagnostics")]
+        let why = if self.batch.as_ref().is_some_and(|b| b.table.full()) { 5 } else { 6 };
+        #[cfg(not(feature = "diagnostics"))]
+        let why = 6;
+        self.end_batch(why);
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
-        Some((scratch, at))
+        Some((scratch, at, 1 + usize::from(self.batch_end)))
     }
 
     /// Indirect execution of a one-argument signature of `kind` (PC
@@ -4389,9 +4404,14 @@ impl State {
             return false;
         }
         // One record without a count: clamped in a batch (`batches`).
+        // How the arguments were clamped (`crate::host::heavy::PATH_NAMES`).
+        let mut path = 8;
         let batch = if batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
-            self.batched(list, &args, arguments, kind)
+            self.batched(list, &args, arguments, kind).map(|(scratch, at, how)| {
+                path = how;
+                (scratch, at)
+            })
         } else {
             None
         };
@@ -4455,6 +4475,12 @@ impl State {
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
+                path = match () {
+                    _ if windowed && records > 1 => 9,
+                    _ if count.is_some() => 10,
+                    _ if max > 1 => 11,
+                    _ => 12,
+                };
                 let bounded = if windowed && records > 1 {
                     crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
                 } else {
@@ -4499,7 +4525,10 @@ impl State {
         {
             let size = self.viewports.first().map_or((0, 0), |v| (v.Width as u32, v.Height as u32));
             list.heavy_note(&p.name, kind == MESH, &self.target_formats, size);
+            list.heavy_path(path);
         }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = path;
         if kind == MESH {
             self.mesh_scissor(list, true);
         }

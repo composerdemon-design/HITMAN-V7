@@ -219,6 +219,12 @@ impl Table {
         Table { at: at as usize, base, sources, ..Table::default() }
     }
 
+    /// Whether no job can be added ([`JOBS`]).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn full(&self) -> bool {
+        self.times.len() as u32 >= JOBS
+    }
+
     /// The place in the scratch buffer of the record of `kind` at `offset`
     /// of the host copy `id`, once the pass has run: a job of it is added if
     /// there is none. `None` if the pass cannot read that copy or has no

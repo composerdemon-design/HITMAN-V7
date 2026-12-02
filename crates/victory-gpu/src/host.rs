@@ -1565,6 +1565,74 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    /// LOCAL (5967d356, ported 2026-12-03): recorded in a sampled frame
+    /// ([`sampling_frame`]): its noted commands are stamped, and read when
+    /// the list is reset.
+    #[cfg(feature = "diagnostics")]
+    sampled: std::sync::atomic::AtomicBool,
+    /// LOCAL (2026-12-03): in a sampled frame, whether its state prelude was
+    /// stamped (0 no, 1 barriers only, 2 with depth-twin copies).
+    #[cfg(feature = "diagnostics")]
+    prelude_timed: std::sync::atomic::AtomicU8,
+}
+
+/// LOCAL (5967d356, ported 2026-12-03 to rank the light lists' programs): one
+/// frame timed every so many seconds (`VICTORY_GPU_SAMPLE=<seconds>`,
+/// diagnostics builds; off unless set, and with `VICTORY_GPU_TIMING`): the
+/// lists recorded in it stamp each noted command on the card (as the timing
+/// run does) and are read when they are reset, which is after their last
+/// submission ran, so nothing waits and the lists run as they do unsampled.
+/// The commands are noted then as with `VICTORY_D3D12_DRED` (a marker each).
+/// The frame line has the sums per sampled frame by pipeline
+/// (`copystat::sampled_line`). A command's time is from the one before's
+/// stamp to its own: draws overlap, so it is its share of the list.
+#[cfg(feature = "diagnostics")]
+fn sample_every_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        if timing() {
+            return 0;
+        }
+        std::env::var("VICTORY_GPU_SAMPLE").ok().and_then(|v| v.trim().parse::<f64>().ok()).map_or(0, |s| (s.max(1.0) * 1000.0) as u64)
+    })
+}
+
+/// The frame sampled last ([`sample_every_ms`]), and when it was chosen.
+#[cfg(feature = "diagnostics")]
+static SAMPLED_FRAME: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(u64::MAX), std::sync::atomic::AtomicU64::new(0)];
+
+/// Frames sampled since the start.
+#[cfg(feature = "diagnostics")]
+pub(crate) static SAMPLED_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether this is a sampled frame ([`sample_every_ms`]), without choosing one.
+#[cfg(feature = "diagnostics")]
+fn in_sampled_frame() -> bool {
+    sample_every_ms() > 0 && SAMPLED_FRAME[0].load(Ordering::Relaxed) == crate::frame::current()
+}
+
+/// Whether a list reset now is recorded in a sampled frame. When the time
+/// has come, the next frame is chosen (all of its lists from its start).
+#[cfg(feature = "diagnostics")]
+fn sampling_frame() -> bool {
+    let every = sample_every_ms();
+    if every == 0 {
+        return false;
+    }
+    let frame = crate::frame::current();
+    if SAMPLED_FRAME[0].load(Ordering::Relaxed) == frame {
+        return true;
+    }
+    let now = now_ms();
+    let last = SAMPLED_FRAME[1].load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= every
+        && SAMPLED_FRAME[1].compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        SAMPLED_FRAME[0].store(frame + 1, Ordering::Relaxed);
+        SAMPLED_FRAMES.fetch_add(1, Ordering::Relaxed);
+    }
+    false
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -1609,6 +1677,10 @@ pub(crate) static PRELUDES_SHARED: std::sync::atomic::AtomicU64 = std::sync::ato
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
 const STAMPS: u32 = 4096;
+/// The commands a list stamps at most: the last two stamps are its state
+/// prelude's, in a sampled frame (`VICTORY_GPU_SAMPLE`).
+#[cfg(feature = "diagnostics")]
+const NOTED: u32 = STAMPS - 3;
 
 /// A marker's text and the host range its command reads (diagnostics).
 #[cfg(feature = "diagnostics")]
@@ -4414,6 +4486,8 @@ mod upq;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
+#[cfg(feature = "diagnostics")]
+mod parts;
 mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
@@ -4914,6 +4988,10 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                #[cfg(feature = "diagnostics")]
+                sampled: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "diagnostics")]
+                prelude_timed: std::sync::atomic::AtomicU8::new(0),
             })
         }
     }
@@ -6675,6 +6753,45 @@ impl Host {
         crate::descriptor::make_waiting();
         #[cfg(feature = "diagnostics")]
         split.part(15);
+        // LOCAL (2026-12-03): in a sampled frame the submission's parts are
+        // stamped on the card (`parts`): the send-up list, the title lists
+        // with their preludes, the compare list.
+        #[cfg(feature = "diagnostics")]
+        {
+            let has_up = sendup.is_some();
+            let has_check = card.as_ref().is_some_and(|c| c.check.is_some());
+            let mut kinds = Vec::with_capacity(3);
+            if has_up {
+                kinds.push("submission send-up");
+            }
+            kinds.push("submission title-lists");
+            if has_check {
+                kinds.push("submission compare");
+            }
+            if let Some(stamps) = self.part_stamps(&kinds) {
+                let mut stamp = stamps.into_iter().map(Some);
+                let n = lists.len();
+                let (titles, end) = (usize::from(has_up), if has_check { n - 1 } else { n });
+                let mut parted = Vec::with_capacity(n + 4);
+                parted.extend(stamp.next());
+                parted.extend(lists[..titles].iter().cloned());
+                if has_up {
+                    parted.extend(stamp.next());
+                }
+                parted.extend(lists[titles..end].iter().cloned());
+                if has_check {
+                    parted.extend(stamp.next());
+                    parted.extend(lists[end..].iter().cloned());
+                }
+                parted.extend(stamp.next());
+                for first in &mut firsts {
+                    if *first > 0 {
+                        *first += 1 + usize::from(has_up);
+                    }
+                }
+                lists = parted;
+            }
+        }
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
         // When it runs on the card, for the timeline.
@@ -7260,7 +7377,7 @@ impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
-        if !timing() {
+        if !timing() && !self.sampled.load(Ordering::Relaxed) {
             return None;
         }
         self.stamps
@@ -7308,7 +7425,7 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     fn slowest(&self, frequency: u64, n: usize) -> Vec<(f64, String)> {
         let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
-        let (Some((_, back)), count) = (self.stamps(), notes.len().min(STAMPS as usize - 1)) else {
+        let (Some((_, back)), count) = (self.stamps(), notes.len().min(NOTED as usize)) else {
             return Vec::new();
         };
         let mut data = std::ptr::null_mut();
@@ -7333,15 +7450,52 @@ impl HostList {
         times
     }
 
+    /// The card time of the list's state prelude, stamped in a sampled frame
+    /// (the top two stamps), after it ran.
+    #[cfg(feature = "diagnostics")]
+    fn prelude_ms(&self, frequency: u64) -> Option<f64> {
+        let (_, back) = self.stamps()?;
+        let from = (STAMPS as usize - 2) * 8;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a read-back buffer the finished prelude resolved into.
+        let [begin, end] = unsafe {
+            back.Map(0, Some(&D3D12_RANGE { Begin: from, End: from + 16 }), Some(&mut data)).ok()?;
+            let s = std::ptr::read_unaligned(data.cast::<u8>().add(from).cast::<[u64; 2]>());
+            back.Unmap(0, None);
+            s
+        };
+        (begin != 0 && end > begin).then(|| (end - begin) as f64 * 1e3 / frequency.max(1) as f64)
+    }
+
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
+        // LOCAL (2026-12-03): in a sampled frame (`VICTORY_GPU_SAMPLE`) what
+        // a list records at its close (twins back to depth, textures back,
+        // the scratch buffers back to common) is its own interval, not the
+        // last command's.
+        // LOCAL (2026-12-03): in a sampled frame (`VICTORY_GPU_SAMPLE`) each
+        // closing step is an interval of its own ("close ..."), not the last
+        // command's.
+        #[cfg(feature = "diagnostics")]
+        let step = |what: &'static str| {
+            if self.sampled.load(Ordering::Relaxed) {
+                self.note_op(|| what.to_owned());
+            }
+        };
+        #[cfg(not(feature = "diagnostics"))]
+        let step = |_: &'static str| {};
+        step("close twins-to-depth");
         self.twins_to_depth();
+        step("close textures-back");
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        step("close scratch-common");
         if let Some((scratch, _)) = scratch {
             self.indirect_common(&scratch);
         }
+        step("close batches-common");
         self.batches_common();
+        step("close budget-out");
         self.card_budget_out();
         self.take_coming();
         #[cfg(feature = "diagnostics")]
@@ -7357,7 +7511,7 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
-            let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
+            let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(NOTED);
             // SAFETY: an open list, our heap and read-back buffer.
             unsafe {
                 self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
@@ -7423,6 +7577,30 @@ impl HostList {
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // LOCAL (5967d356): a sampled frame's list has run: its commands'
+        // times go to the sums (`VICTORY_GPU_SAMPLE`); then whether the next
+        // recording is sampled.
+        #[cfg(feature = "diagnostics")]
+        {
+            if self.sampled.load(Ordering::Relaxed)
+                && !timing()
+                && let Some(host) = host()
+            {
+                // SAFETY: a plain query.
+                let frequency = unsafe { host.queue.GetTimestampFrequency() }.unwrap_or(1);
+                for (ms, op) in self.slowest(frequency, usize::MAX) {
+                    crate::copystat::command_sampled(&op, ms);
+                }
+                let kind = self.prelude_timed.swap(0, Ordering::Relaxed);
+                if kind != 0
+                    && let Some(ms) = self.prelude_ms(frequency)
+                {
+                    crate::copystat::command_sampled(if kind == 2 { "prelude twin-copies" } else { "prelude barriers" }, ms);
+                }
+            }
+            self.prelude_timed.store(0, Ordering::Relaxed);
+            self.sampled.store(sampling_frame(), Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         {
@@ -7446,6 +7624,13 @@ impl HostList {
         }
         if crate::markers::on() {
             crate::markers::begin_list(&self.list, || list_region(&self.list));
+        }
+        // LOCAL (2026-12-03): in a sampled frame the list's head (what it
+        // records before the title's first noted command) is an interval of
+        // its own; unsampled, nothing stamps it (`VICTORY_GPU_SAMPLE`).
+        #[cfg(feature = "diagnostics")]
+        if self.sampled.load(Ordering::Relaxed) {
+            self.note_op(|| "list start".to_owned());
         }
         #[cfg(feature = "diagnostics")]
         if let Some(stamps) = &self.heavy_stamps {
@@ -7817,6 +8002,14 @@ impl HostList {
             fail(format_args!("no host list for a state prelude"));
         };
         let shared = allocator.as_raw() == self.allocator.as_raw();
+        // LOCAL (2026-12-03): in a sampled frame the prelude is stamped in the
+        // top two slots of the list's stamps, read at its reset.
+        #[cfg(feature = "diagnostics")]
+        let timed = if self.sampled.load(Ordering::Relaxed) { self.stamps() } else { None };
+        #[cfg(feature = "diagnostics")]
+        if timed.is_some() {
+            self.prelude_timed.store(if syncs.is_empty() { 1 } else { 2 }, Ordering::Relaxed);
+        }
         if shared && !closed {
             fail(format_args!("a host list's prelude would record with its allocator while the list is open"));
         }
@@ -7827,6 +8020,10 @@ impl HostList {
         let recorded = unsafe {
             (if shared { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
+                #[cfg(feature = "diagnostics")]
+                if let Some((heap, _)) = timed {
+                    list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, STAMPS - 2);
+                }
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
                 }
@@ -7835,6 +8032,11 @@ impl HostList {
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
+                }
+                #[cfg(feature = "diagnostics")]
+                if let Some((heap, back)) = timed {
+                    list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, STAMPS - 1);
+                    list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, STAMPS - 2, 2, back, u64::from(STAMPS - 2) * 8);
                 }
                 list.Close()
             })
@@ -7868,7 +8070,7 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     #[track_caller]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
-        if !dred_on() {
+        if !dred_on() && !self.sampled.load(Ordering::Relaxed) {
             if crate::markers::ops() {
                 let what = what();
                 crate::markers::command(&self.list, &what, std::panic::Location::caller());
@@ -7881,7 +8083,7 @@ impl HostList {
         {
             let started = std::time::Instant::now();
             let at = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
-            if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
+            if let Some((heap, _)) = self.stamps() && at < NOTED {
                 // SAFETY: an open list and our query heap.
                 unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
             }
@@ -7939,6 +8141,15 @@ impl HostList {
     pub(crate) fn heavy_note(&self, pipeline: &str, mesh: bool, formats: &[u32; 9], size: (u32, u32)) {
         if heavy::threshold() > 0 {
             self.heavy.lock().unwrap_or_else(|e| e.into_inner()).note(pipeline, mesh, formats, size);
+        }
+    }
+
+    /// Counts how an indirect execution's arguments were clamped
+    /// (`heavy::PATH_NAMES`), for naming heavy lists (`VICTORY_HEAVY_LISTS`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn heavy_path(&self, path: usize) {
+        if heavy::threshold() > 0 {
+            self.heavy.lock().unwrap_or_else(|e| e.into_inner()).note_path(path);
         }
     }
 

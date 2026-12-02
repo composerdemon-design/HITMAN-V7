@@ -26,6 +26,14 @@
 //! A list that took at least `VICTORY_HEAVY_RECORD_MS` (20 if unset) is
 //! logged when it closes, with its kind (at most 20 such lines in 5 s), so
 //! its time can be matched with the long frames.
+//!
+//! Clamp paths (2026-12-03, the heavy list read: 1.6-4.6 us of card time an
+//! execution, where an argument clamp of its own costs 4.95 us and one in a
+//! window 0.22 us, `crate::indirect` bench): while it is on, every list also
+//! counts how each indirect execution's arguments were clamped
+//! (`crate::draw`'s `execute_indirect`): in the open batch, in a new batch and
+//! why the one before ended, in a window, or by a clamp of its own and why.
+//! A line after each kind's line: per list, and the clamp passes a list.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -144,6 +152,34 @@ pub(crate) fn threshold() -> u32 {
     })
 }
 
+/// How an execution's arguments were clamped ([`PATH_NAMES`]).
+pub(crate) const PATHS: usize = 13;
+
+/// In the open batch; in a new batch, after the one before ended (none yet
+/// in this title list, another host list, a draw whose shaders store, a
+/// copy, dispatches that wrote then a wait or a draw, the batch full, a
+/// source the batch cannot read); in a window; a window clamped ahead; a
+/// clamp of its own (a count buffer, several records, one record).
+pub(crate) const PATH_NAMES: [&str; PATHS] = [
+    "batched",
+    "new batch, first",
+    "new batch after another list",
+    "new batch after a storing draw",
+    "new batch after a copy",
+    "new batch after writes",
+    "new batch after a full one",
+    "new batch for another source",
+    "window",
+    "window clamped ahead",
+    "own clamp, count buffer",
+    "own clamp, several records",
+    "own clamp, one record",
+];
+
+/// The first path that opens a new batch, and the first after them.
+pub(crate) const PATH_NEW: usize = 1;
+const PATH_WINDOW: usize = 8;
+
 /// Where executions drew: the colour formats (8) and the depth format, as
 /// DXGI numbers (0: none), and the first viewport's size.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
@@ -167,9 +203,17 @@ pub(crate) struct Tally {
     calls: u32,
     record_ns: u64,
     wait_us: u64,
+    /// Executions by clamp path ([`PATH_NAMES`]).
+    paths: [u32; PATHS],
 }
 
 impl Tally {
+    pub(crate) fn note_path(&mut self, path: usize) {
+        if let Some(n) = self.paths.get_mut(path) {
+            *n += 1;
+        }
+    }
+
     pub(crate) fn note_direct(&mut self) {
         self.direct += 1;
     }
@@ -209,6 +253,7 @@ struct Kind {
     card_ms: f64,
     timed: u32,
     recorded: Recorded,
+    paths: [u64; PATHS],
 }
 
 /// Recording time of closed lists: how many, the nanoseconds inside their
@@ -379,6 +424,9 @@ pub(crate) fn closed(tally: &mut Tally, pipelines: &std::collections::BTreeSet<S
         k.mesh += u64::from(t.mesh);
         k.direct += u64::from(t.direct);
         k.elsewhere += u64::from(t.executions - n);
+        for (all, n) in k.paths.iter_mut().zip(t.paths) {
+            *all += u64::from(n);
+        }
         for (p, n) in t.by_pipeline {
             *k.pipelines.entry(p).or_default() += u64::from(n);
         }
@@ -446,6 +494,7 @@ fn log(mut s: Summary, now: u64, at: u32) {
     for (t, k) in kinds.iter().take(4) {
         tracing::info!("  {}", kind_text(t, k, secs));
         tracing::info!("  {}", kind_recording_text(t, k, secs));
+        tracing::info!("  {}", kind_paths_text(t, k));
     }
     tracing::info!("  {}", light_text(&light_pipelines, secs));
     let heavy_recorded = kinds.iter().fold(Recorded::default(), |mut all, (_, k)| {
@@ -470,6 +519,32 @@ fn kind_recording_text(t: &Target, k: &Kind, secs: f64) -> String {
         t.width,
         t.height,
         k.recorded.text(secs)
+    )
+}
+
+/// A kind's clamp paths ("clamp paths of that kind ..."), a list's average:
+/// the executions on each path that had any, and the clamp passes (new
+/// batches, windows clamped ahead, own clamps: each a compute pass with its
+/// barriers, and the graphics pipeline and root signature bound again).
+fn kind_paths_text(t: &Target, k: &Kind) -> String {
+    let lists = k.lists.max(1) as f64;
+    let counted: u64 = k.paths.iter().sum();
+    let ran: Vec<String> = k
+        .paths
+        .iter()
+        .zip(PATH_NAMES)
+        .filter(|(n, _)| **n > 0)
+        .map(|(n, name)| format!("{:.1} {name}", *n as f64 / lists))
+        .collect();
+    let passes: u64 = k.paths[PATH_NEW..PATH_WINDOW].iter().sum::<u64>() + k.paths[PATH_WINDOW + 1..].iter().sum::<u64>();
+    format!(
+        "clamp paths of that kind ({} at {}x{}): {:.1} executions a list, {:.1} clamp passes a list: {}",
+        formats(&t.formats),
+        t.width,
+        t.height,
+        counted as f64 / lists,
+        passes as f64 / lists,
+        if ran.is_empty() { "none".to_owned() } else { ran.join(", ") }
     )
 }
 
@@ -594,6 +669,27 @@ mod tests {
              colour none / depth 40 at 2048x2048; card 9.00 ms a list over 2 timed, 4 ms a second, 10.0 us an execution; \
              most run: 300 a list [mesh d4111a6e6ea49d91, pixel c0a7fe77b1862e10] | 100 a list [vertex 58d926085fca4999, pixel edc1cad8ffb79bc9]"
         );
+    }
+
+    #[test]
+    fn clamp_paths_add_up_and_read_as_expected() {
+        let mut t = Tally::default();
+        for path in [0, 0, 0, 3, 8, 9, 10, 12, 12, 99] {
+            t.note_path(path);
+        }
+        assert_eq!(t.paths.iter().sum::<u32>(), 9);
+        let mut k = Kind { lists: 2, ..Kind::default() };
+        for (all, n) in k.paths.iter_mut().zip(t.paths) {
+            *all += 2 * u64::from(n);
+        }
+        let g = Target { formats: [28, 0, 0, 0, 0, 0, 0, 0, 20], width: 2560, height: 1440 };
+        assert_eq!(
+            kind_paths_text(&g, &k),
+            "clamp paths of that kind (colour 28 / depth 20 at 2560x1440): 9.0 executions a list, 5.0 clamp passes a list: \
+             3.0 batched, 1.0 new batch after a storing draw, 1.0 window, 1.0 window clamped ahead, 1.0 own clamp, count buffer, \
+             2.0 own clamp, one record"
+        );
+        assert!(kind_paths_text(&g, &Kind::default()).ends_with("0.0 clamp passes a list: none"));
     }
 
     #[test]

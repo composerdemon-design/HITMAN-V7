@@ -6,11 +6,13 @@ rem   Play-V7.cmd              DLSS Quality, no frame generation (how V7.1's fig
 rem   Play-V7.cmd fg           DLSS Quality and frame generation 2x with Reflex
 rem   Play-V7.cmd nodlss       no DLSS and no frame generation (no Streamline needed)
 rem   Play-V7.cmd precompile   translate every shader into the cache ahead of time, then exit
+rem   Play-V7.cmd nowarmup     without the pipeline warm-up list (early-keys.txt), as V7.1 before
 rem A VICTORY_... setting you set yourself before starting wins over the ones below.
 setlocal EnableExtensions DisableDelayedExpansion
 cd /d "%~dp0"
 set "mode=dlss"
 set "precompile="
+set "warmup=1"
 :args
 if "%~1"=="" goto args_done
 if /i "%~1"=="fg" (
@@ -19,8 +21,10 @@ if /i "%~1"=="fg" (
   set "mode=nodlss"
 ) else if /i "%~1"=="precompile" (
   set "precompile=1"
+) else if /i "%~1"=="nowarmup" (
+  set "warmup="
 ) else (
-  echo Usage: Play-V7.cmd [fg ^| nodlss] [precompile] 1>&2
+  echo Usage: Play-V7.cmd [fg ^| nodlss] [precompile] [nowarmup] 1>&2
   exit /b 2
 )
 shift
@@ -104,6 +108,11 @@ rem (VICTORY_HUD=panel brings back the older panel.)
 if not defined VICTORY_HUD set "VICTORY_HUD=play"
 if not defined VICTORY_PANEL set "VICTORY_PANEL=1"
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
+rem V7.1 warm-up: the pipelines named in early-keys.txt (1,965 keys, recorded on a walk through
+rem the first map) are made while the title starts instead of at their first draw. Keys only:
+rem no compiled pipeline is kept between starts. In our A/B it cut loading by 10 s and the
+rem freezes over 1 s from 2.9-4.6 s to 0-3.5 s a session. "nowarmup" turns it off.
+if defined warmup if not defined VICTORY_EARLY_LIST if exist "%~dp0early-keys.txt" set "VICTORY_EARLY_LIST=%~dp0early-keys.txt"
 
 rem The shaders are translated with exactly these settings, so the game finds them.
 if defined precompile (
@@ -129,6 +138,6 @@ if /i "%mode%"=="fg" if not defined VICTORY_FRAMEGEN set "VICTORY_FRAMEGEN=1"
 if /i "%mode%"=="fg" if not defined VICTORY_FRAMEGEN_X set "VICTORY_FRAMEGEN_X=2"
 :dlss_done
 
-echo Starting "%title%" as GTAVI.exe: V7.1, Series X, %mode%.
+echo Starting "%title%" as GTAVI.exe: V7.1 + warm-up, Series X, %mode%.
 "%runner%" run "%title%" --console series-x --execute
 exit /b %errorlevel%

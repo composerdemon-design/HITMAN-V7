@@ -593,6 +593,7 @@ pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     if !saves() {
+        save_list(now);
         return;
     }
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
@@ -749,6 +750,9 @@ pub(crate) fn slow(key: &str) -> bool {
 
 /// The title pipeline with `key` took `ms` to make.
 pub(crate) fn note_time(key: &str, ms: u64) {
+    if let Some(waits) = waits_kept() {
+        waits.lock().unwrap_or_else(|e| e.into_inner()).entry(key.to_owned()).or_default().1 = ms;
+    }
     if ms < SLOW_MS {
         return;
     }
@@ -765,18 +769,114 @@ pub(crate) fn note_time(key: &str, ms: u64) {
 static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static USED_CHANGED: AtomicBool = AtomicBool::new(false);
 
+/// LOCAL (2026-12-02, the user's warm-up experiment): the early list on its
+/// own, outside the pipelines folder the launchers move aside before every
+/// start. `VICTORY_EARLY_LIST=<file>`: the list read at the start instead of
+/// the folder's. `VICTORY_EARLY_LIST_SAVE=<file>`: the list written there,
+/// keys only (never a compiled pipeline; the pipelines are still made fresh
+/// each run), also with `VICTORY_LIBRARY_SAVE=0`. Both unset: as before.
+fn early_list_path(var: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os(var).filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
+}
+
+/// The keys the list held at the start (for the first-draw counts).
+static LISTED: OnceLock<HashSet<String>> = OnceLock::new();
+
 fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
     let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
     if used.is_none() {
-        let listed = DIR
-            .get()
-            .and_then(|d| std::fs::read_to_string(d.join(EARLY_FILE)).ok())
-            .unwrap_or_default();
+        let own = early_list_path("VICTORY_EARLY_LIST");
+        let listed = match &own {
+            Some(file) => std::fs::read_to_string(file).ok(),
+            None => DIR.get().and_then(|d| std::fs::read_to_string(d.join(EARLY_FILE)).ok()),
+        }
+        .unwrap_or_default();
         let set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
-        tracing::info!(pipelines = set.len(), "title pipelines to start early");
+        tracing::info!(
+            pipelines = set.len(),
+            from = %own.as_ref().map_or_else(|| "the pipelines folder".to_owned(), |f| f.display().to_string()),
+            "title pipelines to start early"
+        );
+        let _ = LISTED.set(set.clone());
         *used = Some(set);
     }
     used
+}
+
+/// Whether `key` was on the list the run started with.
+pub(crate) fn listed_at_start(key: &str) -> bool {
+    // (Loads the list on first call; the guard is let go at once.)
+    drop(used());
+    LISTED.get().is_some_and(|s| s.contains(key))
+}
+
+/// LOCAL (2026-12-02, the user: a smaller list of the pipelines that cost
+/// waits): with `VICTORY_EARLY_LIST_SAVE`, per title pipeline the ms draws
+/// waited for it in this run and the ms it took to make; written beside the
+/// list as `<file>.waits.txt` ("key waited_ms made_ms", most waited first,
+/// only pipelines draws waited for).
+type Waits = Mutex<std::collections::HashMap<String, (u64, u64)>>;
+
+fn waits_kept() -> Option<&'static Waits> {
+    static WAITS: OnceLock<Option<Waits>> = OnceLock::new();
+    WAITS
+        .get_or_init(|| early_list_path("VICTORY_EARLY_LIST_SAVE").map(|_| Mutex::new(Default::default())))
+        .as_ref()
+}
+
+/// Draws waited `waited` for the title pipeline with `key`.
+pub(crate) fn note_wait(key: &str, waited: std::time::Duration) {
+    let ms = waited.as_millis() as u64;
+    if ms == 0 {
+        return;
+    }
+    if let Some(waits) = waits_kept() {
+        waits.lock().unwrap_or_else(|e| e.into_inner()).entry(key.to_owned()).or_default().0 += ms;
+        USED_CHANGED.store(true, Ordering::Relaxed);
+    }
+}
+
+fn save_waits(list: &std::path::Path) {
+    let Some(waits) = waits_kept() else { return };
+    let mut rows: Vec<(String, u64, u64)> = waits
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(_, (waited, _))| *waited > 0)
+        .map(|(key, (waited, made))| (key.clone(), *waited, *made))
+        .collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let text: Vec<String> = rows.iter().map(|(key, waited, made)| format!("{key} {waited} {made}")).collect();
+    let mut name = list.file_name().unwrap_or_default().to_os_string();
+    name.push(".waits.txt");
+    let file = list.with_file_name(name);
+    match write_atomically(&file, text.join("\n").as_bytes()) {
+        Ok(()) => tracing::info!(pipelines = rows.len(), file = %file.display(), "pipeline waits saved"),
+        Err(e) => tracing::warn!(error = %e, file = %file.display(), "pipeline waits not saved"),
+    }
+}
+
+/// With `VICTORY_EARLY_LIST_SAVE` and no library saves: the list alone,
+/// written when it changed, at most every 20 s (or `now`).
+fn save_list(now: bool) {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let Some(file) = early_list_path("VICTORY_EARLY_LIST_SAVE") else { return };
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if !now && last.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(20)) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    if !USED_CHANGED.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let keys: Vec<String> = used().iter().flatten().cloned().collect();
+    match write_atomically(&file, keys.join("\n").as_bytes()) {
+        Ok(()) => tracing::info!(keys = keys.len(), file = %file.display(), "early pipeline list saved (keys only)"),
+        Err(e) => tracing::warn!(error = %e, file = %file.display(), "early pipeline list not saved"),
+    }
+    save_waits(&file);
 }
 
 /// Whether the title pipeline with `key` was requested in this or an earlier run.

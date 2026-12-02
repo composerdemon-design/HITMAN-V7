@@ -6,7 +6,7 @@ NVIDIA RTX cards. It is built on
 [playablegames-peppa](https://github.com/Peppacodes/playablegames-peppa) and carries
 fixes from other VIctory forks (see [Credits](#credits)).
 
-**Current build: V7.1** (2026-12-02).
+**Current build: V7.1 + warm-up** (2026-12-03). What changed in each version: [CHANGELOG.md](CHANGELOG.md).
 
 - **No downloads:** there are no prebuilt programs here. You build it from this source.
 - **No game files:** nothing from the game is in this repository; you need your own dump.
@@ -42,6 +42,7 @@ $env:VICTORY_STREAMLINE_DIR = 'C:\sdk\Streamline\bin\x64'  # optional, for DLSS
 | `Play-V7.cmd fg` | Adds DLSS frame generation 2x with Reflex |
 | `Play-V7.cmd nodlss` | Runs without DLSS (no Streamline needed) |
 | `Play-V7.cmd precompile` | Translates every shader into the cache, then exits. Run it once, and again after you update |
+| `Play-V7.cmd nowarmup` | Starts without the pipeline warm-up list (`early-keys.txt`), as V7.1 before |
 
 What the launcher does:
 
@@ -53,6 +54,9 @@ What the launcher does:
 - **No kept pipeline library:** it clears the port's pipeline library folder at every
   start, because a kept library corrupted the picture in our tests (black staircase
   tiles in shadows).
+- **Warm-up:** the pipelines listed in `early-keys.txt` are made while the title starts,
+  instead of at their first draw. Only the keys are kept, never compiled pipelines.
+  `nowarmup` turns this off.
 - **Settings:** it sets V7.1's tested switches. Any `VICTORY_...` variable you set
   yourself wins over the launcher's.
 
@@ -87,12 +91,28 @@ session, not a side-by-side test:
 | p95 | 116 ms | 110 ms | 160 ms |
 | p99 | 206 ms | 168 ms | 403 ms |
 
+The warm-up was measured on its own in two pairs with it off and on, on the same route:
+- loading 64 against 74 s;
+- freezes over 1 s 0-3.5 against 2.9-4.6 s a session;
+- p99 129-200 against 196-215 ms;
+- the same median and memory.
+
 ## Known issues
 
-- Long frames: most frames over 250 ms are waits on the CPU side (the title's main
-  thread polling while our threads park). The cause isn't found yet.
-- Rare freezes of several seconds: creating a pipeline can get stuck in NVIDIA's shader
-  disk cache.
+- **Long frames over 250 ms:** the title's main thread waits on a fence that the layer
+  signals once the card's writes are copied back. In the worst traced frame it was
+  blocked by a Windows memory-manager rebuild while RAM was nearly full. Not fixed yet.
+- **Freezes of several seconds:** mostly pipelines made at first use. The warm-up removes
+  most of them on the map it was recorded on.
+- **Near roads flat in the city:** the terrain's feedback image is never written. Under
+  investigation.
+
+## New in V7.1 + warm-up
+
+- The pipeline warm-up (`VICTORY_EARLY_LIST`, on in `Play-V7.cmd`).
+- Per-pipeline wait recording (`VICTORY_EARLY_LIST_SAVE`).
+- A card-time sampler per program (`VICTORY_GPU_SAMPLE`), off unless set.
+- Details in [CHANGELOG.md](CHANGELOG.md).
 
 ## New in V7.1 (over V7)
 

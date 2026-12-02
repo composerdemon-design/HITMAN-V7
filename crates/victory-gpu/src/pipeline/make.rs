@@ -345,6 +345,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        first_use(p);
         super::library::note_used(&p.key);
     }
     if p.made.get().is_none() {
@@ -356,6 +357,29 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// LOCAL (2026-12-02, warm-up experiment): first draws or dispatches of a
+/// pipeline, by whether its key was on the early list at the start and
+/// whether it was made by then: [listed made, listed not made, other made,
+/// other not made]. A line every 10 s while they change.
+static FIRST_USES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn first_use(p: &Pending) {
+    let listed = super::library::listed_at_start(&p.key);
+    let made = p.made.get().is_some();
+    FIRST_USES[usize::from(!listed) * 2 + usize::from(!made)].fetch_add(1, Ordering::Relaxed);
+    static LINE: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LINE.load(Ordering::Relaxed);
+    if now >= last + 10_000 && LINE.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let [a, b, c, d] = FIRST_USES.each_ref().map(|n| n.load(Ordering::Relaxed));
+        tracing::info!(
+            "pipelines at their first draw: listed early {a} made, {b} not made yet; not listed {c} made, {d} not made yet \
+             (started early so far {})",
+            super::library::EARLY.load(Ordering::Relaxed)
+        );
+    }
 }
 
 /// LOCAL: waits for a character producer until it is made (or refused),
@@ -371,6 +395,7 @@ fn wait_until_made(p: &Pending) {
     }
     drop(held);
     let waited = started.elapsed();
+    super::library::note_wait(&p.key, waited);
     CHARACTER_WAITS.fetch_add(1, Ordering::Relaxed);
     if waited > Duration::from_millis(250) {
         tracing::info!(
@@ -486,6 +511,7 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
+    super::library::note_wait(&p.key, waited);
     if wait_once() && p.made.get().is_none() {
         let before = p.waited_us.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
         if Duration::from_micros(before) + waited >= budget {
