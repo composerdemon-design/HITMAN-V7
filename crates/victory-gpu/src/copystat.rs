@@ -1061,6 +1061,23 @@ fn submitter(all: &mut Vec<(u32, Submitter)>, id: u32) -> &mut Submitter {
     &mut all[at].1
 }
 
+thread_local! {
+    /// Pipeline waits of this thread so far (microseconds).
+    static WAITED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread waited `us` for a pipeline (counted in `C::PipelineWaitUs`).
+pub(crate) fn pipeline_waited(us: u64) {
+    add(C::PipelineWaitUs, us);
+    WAITED_HERE.with(|w| w.set(w.get() + us));
+}
+
+/// This thread's pipeline waits so far (microseconds): the difference over
+/// a list call is what the call waited.
+pub(crate) fn pipeline_waited_here() -> u64 {
+    WAITED_HERE.with(std::cell::Cell::get)
+}
+
 /// A list call on this thread that began at `started` has returned.
 pub(crate) fn recorded(started: std::time::Instant) {
     let took = started.elapsed();

@@ -920,7 +920,85 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// With `VICTORY_PIX=1` (off by default): PIX's GPU capturer is loaded before
+/// the device is made, so that `pixtool attach <pid> take-capture` can capture
+/// the running game at any moment (Microsoft's documented way for programmatic
+/// attach: the capturer must be in the process before D3D12 is first used).
+/// The newest `WinPixGpuCapturer.dll` under `%ProgramFiles%\Microsoft PIX`.
+fn load_pix_capturer() {
+    if std::env::var_os("VICTORY_PIX").is_none_or(|v| v != "1") {
+        return;
+    }
+    let root = std::path::Path::new(&std::env::var_os("ProgramFiles").unwrap_or_else(|| "C:\\Program Files".into()))
+        .join("Microsoft PIX");
+    let mut versions: Vec<_> = std::fs::read_dir(&root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path().join("WinPixGpuCapturer.dll"))
+        .filter(|p| p.is_file())
+        .collect();
+    versions.sort();
+    let Some(dll) = versions.pop() else {
+        tracing::warn!(root = %root.display(), "VICTORY_PIX=1: no WinPixGpuCapturer.dll found");
+        return;
+    };
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = dll.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: a null-terminated path; the module stays loaded for the process.
+    let module = unsafe { windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::PCWSTR(wide.as_ptr())) };
+    match module {
+        Ok(module) => {
+            // SAFETY: a name the capturer exports (what pix3_win.h's
+            // PIXGpuCaptureNextFrames calls); its signature is pix3's.
+            let next = unsafe { windows::Win32::System::LibraryLoader::GetProcAddress(module, windows::core::s!("CaptureNextFrame")) };
+            let _ = PIX_NEXT.set(next.map(|f| f as usize));
+            tracing::info!(
+                dll = %dll.display(),
+                trigger = %pix_trigger().display(),
+                "VICTORY_PIX=1: PIX GPU capturer loaded; a capture is taken when the trigger file appears (diag.ps1 pix)"
+            )
+        }
+        Err(e) => tracing::warn!(dll = %dll.display(), error = %e, "VICTORY_PIX=1: the PIX GPU capturer did not load"),
+    }
+}
+
+/// The capturer's `CaptureNextFrame(file, frames)`, if loaded.
+static PIX_NEXT: OnceLock<Option<usize>> = OnceLock::new();
+
+/// The file whose appearance asks for a capture (`VICTORY_PIX_TRIGGER`, else
+/// `%TEMP%\victory-pix-capture.txt`): its text is the `.wpix` path to write.
+fn pix_trigger() -> std::path::PathBuf {
+    std::env::var_os("VICTORY_PIX_TRIGGER")
+        .map(Into::into)
+        .unwrap_or_else(|| std::env::temp_dir().join("victory-pix-capture.txt"))
+}
+
+/// Once a frame, with the capturer loaded: if the trigger file is there, PIX
+/// captures the next frame into the path it names and the file goes.
+fn pix_poll() {
+    let Some(Some(next)) = PIX_NEXT.get() else {
+        return;
+    };
+    let trigger = pix_trigger();
+    let Ok(text) = std::fs::read_to_string(&trigger) else {
+        return;
+    };
+    let _ = std::fs::remove_file(&trigger);
+    let file = text.trim();
+    if file.is_empty() {
+        return;
+    }
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = std::ffi::OsStr::new(file).encode_wide().chain(std::iter::once(0)).collect();
+    type Next = unsafe extern "system" fn(windows::core::PCWSTR, u32) -> windows::core::HRESULT;
+    // SAFETY: the capturer's export, called with a null-terminated path.
+    let hr = unsafe { std::mem::transmute::<usize, Next>(*next)(windows::core::PCWSTR(wide.as_ptr()), 1) };
+    tracing::info!(file, hr = format_args!("{:#x}", hr.0), "PIX capture of the next frame asked for (VICTORY_PIX=1)");
+}
+
 fn create() -> windows::core::Result<Host> {
+    load_pix_capturer();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
@@ -1437,6 +1515,16 @@ pub(crate) struct HostList {
     /// What its indirect executions ran, for the report of a removed device.
     #[cfg(feature = "diagnostics")]
     indirects: indirects::Shared,
+    /// Its executions by target set and pipeline, for naming heavy lists
+    /// (`VICTORY_HEAVY_LISTS`, [`heavy`]).
+    #[cfg(feature = "diagnostics")]
+    heavy: Mutex<heavy::Tally>,
+    /// Its card time while naming is on: two timestamps, and what the time
+    /// of its last closing goes to (`heavy::closed`), read at its reset.
+    #[cfg(feature = "diagnostics")]
+    heavy_stamps: Option<heavy::Stamps>,
+    #[cfg(feature = "diagnostics")]
+    heavy_last: Mutex<Option<heavy::Goes>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -2057,12 +2145,17 @@ pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
     name_it(object, text);
 }
 
+/// The region a host list's recording is in (`VICTORY_MARKERS`).
+fn list_region(list: &ID3D12GraphicsCommandList) -> String {
+    format!("victory list {:#x} frame {}", list.as_raw() as usize, crate::frame::current())
+}
+
 fn name_it(object: &impl Interface, text: impl FnOnce() -> String) {
     #[cfg(feature = "diagnostics")]
     if crate::replay::record::on() {
         let text = text();
         crate::replay::record::name(object, &text);
-        if dred_any()
+        if (dred_any() || crate::markers::on())
             && let Ok(object) = object.cast::<ID3D12Object>()
         {
             // SAFETY: a plain call on a live object.
@@ -2070,7 +2163,8 @@ fn name_it(object: &impl Interface, text: impl FnOnce() -> String) {
         }
         return;
     }
-    if dred_any()
+    // Names for device-removed reports, and for captures (`VICTORY_MARKERS`).
+    if (dred_any() || crate::markers::on())
         && let Ok(object) = object.cast::<ID3D12Object>()
     {
         // SAFETY: a plain call on a live object.
@@ -4308,6 +4402,10 @@ pub(crate) mod awake;
 mod card_steps;
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
+mod heavy;
+#[cfg(feature = "diagnostics")]
+mod hud;
+#[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
 pub(crate) mod rec;
@@ -4746,6 +4844,16 @@ impl Host {
                 &allocator,
                 None,
             )?;
+            // (Made open: its first recording begins here.)
+            #[cfg(feature = "diagnostics")]
+            let heavy_stamps = heavy::Stamps::make(&self.device);
+            #[cfg(feature = "diagnostics")]
+            if let Some(stamps) = &heavy_stamps {
+                stamps.begin(&list);
+            }
+            if crate::markers::on() {
+                crate::markers::begin_list(&list, || list_region(&list));
+            }
             let prelude = OnceLock::new();
             // (A prelude on the list's own allocator is made at its first
             // use, when the list is closed: `prelude_shares`.)
@@ -4784,6 +4892,12 @@ impl Host {
                 twins: Mutex::default(),
                 prelude,
                 pipelines,
+                #[cfg(feature = "diagnostics")]
+                heavy: Mutex::default(),
+                #[cfg(feature = "diagnostics")]
+                heavy_stamps,
+                #[cfg(feature = "diagnostics")]
+                heavy_last: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
                 indirects,
                 budget: OnceLock::new(),
@@ -6585,6 +6699,15 @@ impl Host {
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
+                let _region = crate::markers::queue_region(&self.queue, || {
+                    format!(
+                        "victory submission {} frame {}: {} lists, {} runs, sent ahead",
+                        *submitted,
+                        crate::frame::current(),
+                        lists.len(),
+                        runs.len()
+                    )
+                });
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
@@ -6645,6 +6768,15 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
+                let region = crate::markers::queue_region(&self.queue, || {
+                    format!(
+                        "victory submission {} frame {}: {} lists, {} runs, waited for",
+                        *submitted,
+                        crate::frame::current(),
+                        group.len(),
+                        runs.len()
+                    )
+                });
                 self.queue.ExecuteCommandLists(group);
                 // (`VICTORY_FEED_ONE_CALL`: the send-up list went in the
                 // first group; the queue's order is let go.)
@@ -6654,6 +6786,7 @@ impl Host {
                     .queue
                     .Signal(&self.fence, *submitted)
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                drop(region);
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp);
                 match waited {
@@ -7212,6 +7345,17 @@ impl HostList {
         self.card_budget_out();
         self.take_coming();
         #[cfg(feature = "diagnostics")]
+        {
+            let goes = heavy::closed(
+                &mut self.heavy.lock().unwrap_or_else(|e| e.into_inner()),
+                &self.pipelines.lock().unwrap_or_else(|e| e.into_inner()),
+            );
+            if let (Some(goes), Some(stamps)) = (goes, &self.heavy_stamps) {
+                stamps.end(&self.list);
+                *self.heavy_last.lock().unwrap_or_else(|e| e.into_inner()) = Some(goes);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
             // SAFETY: an open list, our heap and read-back buffer.
@@ -7219,6 +7363,9 @@ impl HostList {
                 self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
+        }
+        if crate::markers::on() {
+            crate::markers::end_list(&self.list);
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
@@ -7257,6 +7404,14 @@ impl HostList {
         self.changed_something();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        // Its runs have finished: its card time goes to its kind (`heavy`).
+        #[cfg(feature = "diagnostics")]
+        if let Some(stamps) = &self.heavy_stamps
+            && let Some(goes) = self.heavy_last.lock().unwrap_or_else(|e| e.into_inner()).take()
+            && let Some((begin, end)) = stamps.read(heavy::frequency())
+        {
+            heavy::timed(goes, begin, end);
+        }
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
         self.upscale.store(0, Ordering::Relaxed);
@@ -7288,6 +7443,13 @@ impl HostList {
         };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
+        }
+        if crate::markers::on() {
+            crate::markers::begin_list(&self.list, || list_region(&self.list));
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(stamps) = &self.heavy_stamps {
+            stamps.begin(&self.list);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -7687,7 +7849,10 @@ impl HostList {
     /// command whose text the list keeps (diagnostics, with device-removed
     /// data on): the report pairs the breadcrumbs' marker commands with the
     /// texts in order and names the commands a fault stopped among.
+    /// With `VICTORY_MARKERS=2` the same text is a marker for captures,
+    /// with the line that called this.
     #[cfg(feature = "diagnostics")]
+    #[track_caller]
     pub(crate) fn note_op(&self, what: impl FnOnce() -> String) {
         self.note(what, None);
     }
@@ -7695,13 +7860,21 @@ impl HostList {
     /// As [`HostList::note_op`], for a copy that reads the host GPU range
     /// `(address, bytes)`: the report places the faulting address in it.
     #[cfg(feature = "diagnostics")]
+    #[track_caller]
     pub(crate) fn note_read(&self, what: impl FnOnce() -> String, range: (u64, u64)) {
         self.note(what, Some(range));
     }
 
     #[cfg(feature = "diagnostics")]
+    #[track_caller]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
         if !dred_on() {
+            if crate::markers::ops() {
+                let what = what();
+                crate::markers::command(&self.list, &what, std::panic::Location::caller());
+                crate::capture::op(std::ptr::from_ref(self) as usize, || what);
+                return;
+            }
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
         }
@@ -7756,6 +7929,33 @@ impl HostList {
     pub(crate) fn ran_indirect(&self, pipeline: usize, name: &str, kind: u32, count: u32, user: &[u32]) {
         if dred_on() || dred_light() {
             self.indirects.lock().unwrap_or_else(|e| e.into_inner()).note(pipeline, name, kind, count, user);
+        }
+    }
+
+    /// Notes an execution for naming heavy lists (`VICTORY_HEAVY_LISTS`):
+    /// its pipeline, whether it is a mesh dispatch, the bound target
+    /// formats and the first viewport's size.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn heavy_note(&self, pipeline: &str, mesh: bool, formats: &[u32; 9], size: (u32, u32)) {
+        if heavy::threshold() > 0 {
+            self.heavy.lock().unwrap_or_else(|e| e.into_inner()).note(pipeline, mesh, formats, size);
+        }
+    }
+
+    /// Counts a direct draw for naming heavy lists (`VICTORY_HEAVY_LISTS`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn heavy_direct(&self) {
+        if heavy::threshold() > 0 {
+            self.heavy.lock().unwrap_or_else(|e| e.into_inner()).note_direct();
+        }
+    }
+
+    /// A list call recorded into this list for `took`, `waited_us` of it
+    /// waiting for pipelines (recording time by pass, `VICTORY_HEAVY_LISTS`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn heavy_recorded(&self, took: std::time::Duration, waited_us: u64) {
+        if heavy::threshold() > 0 {
+            self.heavy.lock().unwrap_or_else(|e| e.into_inner()).recorded(took, waited_us);
         }
     }
 
@@ -10800,6 +11000,7 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        pix_poll();
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {
@@ -11067,6 +11268,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
+            crate::markers::queue_marker(&self.queue, || format!("victory present, frame {frame}"));
             // Frame generation: the frame's markers, constants and tags.
             let presenting = crate::streamline::present_begins(
                 frame,

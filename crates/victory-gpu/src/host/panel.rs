@@ -294,12 +294,15 @@ pub(super) struct Panel {
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
+    /// `VICTORY_HUD`: the Hitman-X HUD in place of this panel.
+    hud: Option<super::hud::Hud>,
 }
 
 impl Panel {
     pub(super) fn new() -> Panel {
         let now = Instant::now();
         Panel {
+            hud: super::hud::asked().map(super::hud::Hud::new),
             since: now,
             frames: 0,
             last: now,
@@ -316,6 +319,10 @@ impl Panel {
     /// A frame was presented; `line`: the counters go back to 0 right behind
     /// this call. (Not shown it asks for the key's state and no more.)
     pub(super) fn frame(&mut self, line: bool) {
+        if let Some(hud) = &mut self.hud {
+            hud.frame();
+            return;
+        }
         if pressed() {
             shown().fetch_xor(true, Ordering::Relaxed);
         }
@@ -358,6 +365,10 @@ impl Panel {
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
     ) {
+        if let Some(hud) = &mut self.hud {
+            hud.draw(host, list, back, (width, height), format);
+            return;
+        }
         if !shown().load(Ordering::Relaxed) || self.lines.is_empty() || self.failed {
             return;
         }

@@ -1442,6 +1442,11 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     }
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
+    if changed {
+        for (slot, value) in HUD_UPSCALE.iter().zip([mode + 1, camera.render[0], camera.render[1], output[0], output[1]]) {
+            slot.store(value, Relaxed);
+        }
+    }
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
     let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
     // SAFETY: constants for this frame and viewport.
@@ -2302,6 +2307,39 @@ fn texture(
 
 /// Frames shown per frame of the title while frame generation is on.
 static FG_TIMES: AtomicU32 = AtomicU32::new(2);
+
+/// The last DLSS upscaling, for the HUD: its `sl::DLSSMode` plus one (0:
+/// none yet), render width and height, output width and height.
+static HUD_UPSCALE: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
+
+/// What the HUD (`crate::host::hud`) shows of frame generation, read from
+/// the counters the presents keep: whether it was asked for and could be
+/// made ready, presents with it on and frames it showed since the start
+/// (the HUD takes differences), and frames shown per frame of the title.
+pub(crate) struct HudFrameGen {
+    pub(crate) asked: bool,
+    pub(crate) ready: bool,
+    pub(crate) on_presents: u64,
+    pub(crate) shown: u64,
+    pub(crate) times: u32,
+}
+
+pub(crate) fn hud_framegen() -> HudFrameGen {
+    HudFrameGen {
+        asked: PLAN.get().is_some_and(|p| p.asked.framegen),
+        ready: FG_READY.load(Acquire),
+        on_presents: FG_ON_ALL.load(Relaxed),
+        shown: FG_SHOWN_ALL.load(Relaxed),
+        times: FG_TIMES.load(Relaxed),
+    }
+}
+
+/// The last DLSS upscaling for the HUD: its mode's name, the render size and
+/// the output size. `None` before the first (or without DLSS).
+pub(crate) fn hud_upscale() -> Option<(&'static str, [u32; 2], [u32; 2])> {
+    let v = HUD_UPSCALE.each_ref().map(|a| a.load(Relaxed));
+    (v[0] != 0).then(|| (plan::sl_mode_name(v[0] - 1), [v[1], v[2]], [v[3], v[4]]))
+}
 /// Presents with frame generation on while a window of this process had
 /// the focus (since the last frame-rate line).
 static FG_FOCUSED: AtomicU64 = AtomicU64::new(0);

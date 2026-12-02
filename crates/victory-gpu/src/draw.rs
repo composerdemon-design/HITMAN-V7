@@ -3539,6 +3539,8 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                         list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, x, &self.user);
+                        let size = self.viewports.first().map_or((0, 0), |v| (v.Width as u32, v.Height as u32));
+                        list.heavy_note(&p.name, true, &self.target_formats, size);
                     }
                     // (The host takes 65,535 groups in a dimension: more is
                     // undefined there.)
@@ -4081,6 +4083,8 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            #[cfg(feature = "diagnostics")]
+            list.heavy_direct();
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -4212,6 +4216,8 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            #[cfg(feature = "diagnostics")]
+            list.heavy_direct();
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -4489,6 +4495,11 @@ impl State {
         });
         #[cfg(feature = "diagnostics")]
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
+        #[cfg(feature = "diagnostics")]
+        {
+            let size = self.viewports.first().map_or((0, 0), |v| (v.Width as u32, v.Height as u32));
+            list.heavy_note(&p.name, kind == MESH, &self.target_formats, size);
+        }
         if kind == MESH {
             self.mesh_scissor(list, true);
         }

@@ -171,22 +171,31 @@ pub struct Span {
     name: &'static str,
     /// When it began (0: nothing is recorded).
     began: u64,
+    /// Whether it is also a PIX CPU event (`VICTORY_MARKERS`), to be ended.
+    pix: bool,
 }
 
 /// A span named `name`.
 #[inline(always)]
+#[track_caller]
 pub fn span(name: &'static str) -> Span {
     Span {
         name,
         began: if on() { ticks() } else { 0 },
+        pix: crate::markers::cpu_on() && crate::markers::cpu_begin(name, std::panic::Location::caller()),
     }
 }
 
 impl Span {
     /// The span ends here and another begins.
     #[inline(always)]
+    #[track_caller]
     pub fn next(&mut self, name: &'static str) {
         self.close();
+        if self.pix {
+            crate::markers::cpu_end();
+            self.pix = crate::markers::cpu_begin(name, std::panic::Location::caller());
+        }
         (self.name, self.began) = (name, if on() { ticks() } else { 0 });
     }
 
@@ -210,6 +219,9 @@ impl Drop for Span {
     fn drop(&mut self) {
         if self.began != 0 {
             self.close();
+        }
+        if self.pix {
+            crate::markers::cpu_end();
         }
     }
 }

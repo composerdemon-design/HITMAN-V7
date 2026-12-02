@@ -2984,6 +2984,34 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
 }
 
 #[cfg(test)]
+mod order_tests {
+    use super::{KERNEL_PAGE, Shadow};
+
+    /// CPU-105 (`VICTORY_TAKE_FINE`): a refresh's parts are taken on
+    /// several threads and note their changes in the order they finish; a
+    /// note joins only the one before it. The 3-of-5 failures of
+    /// `host::refresh_tests::only_what_differs_goes_up` were this order:
+    /// `[(3 parts on, 4 parts), (0, 3 parts)]` for one range. What goes up
+    /// comes out in order and joined however the parts finished.
+    #[test]
+    fn changes_noted_out_of_order_go_up_in_order_and_joined() {
+        const P: usize = 16 * KERNEL_PAGE;
+        let room = vec![0u8; 5 * P];
+        let title = (room.as_ptr() as usize).next_multiple_of(KERNEL_PAGE);
+        let mut side = vec![0u8; 4 * P];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+        // The last part finishes first, then the others in order.
+        copy.card_changed_runs([(3 * P, 4 * P), (0, P), (P, 2 * P), (2 * P, 3 * P)].into_iter());
+        assert_eq!(copy.take_dirty(), [(0, 4 * P)]);
+        // Two apart, the later first.
+        copy.card_changed_runs([(2 * P, 3 * P), (0, P)].into_iter());
+        assert_eq!(copy.send_up(1, 0), [(0, P), (2 * P, 3 * P)]);
+        assert_eq!(copy.take_dirty(), []);
+        drop(room);
+    }
+}
+
+#[cfg(test)]
 mod landing_tests {
     use super::{KERNEL_PAGE, Shadow};
 
@@ -5047,16 +5075,20 @@ impl Shadow {
     pub(crate) fn send_up(&self, number: u64, merged: u64) -> Vec<(usize, usize)> {
         let card = self.card.as_ref().unwrap();
         let mut dirty = card.dirty.lock().unwrap();
-        let ranges = std::mem::take(&mut *dirty);
+        // In order and joined: the parts of a refresh taken on several
+        // threads ([`Shadow::take_all`]) note their changes in the order
+        // they finish, and a note joins only the one before it.
+        let ranges = joined(std::mem::take(&mut *dirty));
         let mut sent = card.sent.lock().unwrap();
         sent.forget(merged);
-        sent.note(number, ranges.clone());
+        sent.note_joined(number, ranges.clone());
         ranges
     }
 
-    /// What is to go up to the card, taken.
+    /// What is to go up to the card, taken, in order and joined (as
+    /// [`Shadow::send_up`] and the relay's sends take it).
     pub(crate) fn take_dirty(&self) -> Vec<(usize, usize)> {
-        std::mem::take(&mut *self.card.as_ref().unwrap().dirty.lock().unwrap())
+        joined(std::mem::take(&mut *self.card.as_ref().unwrap().dirty.lock().unwrap()))
     }
 }
 
@@ -5363,10 +5395,79 @@ struct Entry {
 static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
 
 fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
+    let asked = buffers_timing::on().then(std::time::Instant::now);
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(asked) = asked {
+        buffers_timing::waited(buffers_timing::WRITE, asked.elapsed());
+    }
     // What threads remember of it ([`FOUND`]) is of before.
     BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
     map
+}
+
+/// Diagnostics: how long threads wait for [`BUFFERS`] and how long
+/// [`lookup`] holds it to make a copy (`VICTORY_BUFFERS_TIMING=1`; off unless
+/// set: then nothing is timed). A line every 5 s: read waits, write waits,
+/// copies made under the write lock (count, total and longest of each).
+mod buffers_timing {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    pub(super) const READ: usize = 0;
+    pub(super) const WRITE: usize = 1;
+    pub(super) const MADE: usize = 2;
+    /// Per kind: count, total ns, longest ns.
+    static STATS: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
+    static SINCE: OnceLock<Instant> = OnceLock::new();
+    static LAST_LINE_MS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_BUFFERS_TIMING"))
+    }
+
+    pub(super) fn waited(kind: usize, took: Duration) {
+        let ns = took.as_nanos() as u64;
+        let s = &STATS[kind];
+        s[0].fetch_add(1, Ordering::Relaxed);
+        s[1].fetch_add(ns, Ordering::Relaxed);
+        s[2].fetch_max(ns, Ordering::Relaxed);
+        line();
+    }
+
+    /// Times [`super::lookup`]'s hold of the write lock while it makes a copy.
+    pub(super) struct Held(Instant);
+    impl Held {
+        pub(super) fn start() -> Option<Held> {
+            on().then(|| Held(Instant::now()))
+        }
+    }
+    impl Drop for Held {
+        fn drop(&mut self) {
+            waited(MADE, self.0.elapsed());
+        }
+    }
+
+    fn line() {
+        let now = SINCE.get_or_init(Instant::now).elapsed().as_millis() as u64;
+        let last = LAST_LINE_MS.load(Ordering::Relaxed);
+        if now < last + 5000 || LAST_LINE_MS.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return;
+        }
+        let take = |kind: usize| {
+            let s = &STATS[kind];
+            (s[0].swap(0, Ordering::Relaxed), s[1].swap(0, Ordering::Relaxed) as f64 / 1e6, s[2].swap(0, Ordering::Relaxed) as f64 / 1e6)
+        };
+        let (rn, rms, rmax) = take(READ);
+        let (wn, wms, wmax) = take(WRITE);
+        let (mn, mms, mmax) = take(MADE);
+        tracing::info!(
+            "BUFFERS lock over the last {:.1} s (VICTORY_BUFFERS_TIMING): read waits {rn} ({rms:.2} ms, longest {rmax:.2} ms); \
+             write waits {wn} ({wms:.2} ms, longest {wmax:.2} ms); copies made under the write lock {mn} (held {mms:.2} ms, longest {mmax:.2} ms)",
+            (now - last) as f64 / 1e3
+        );
+    }
 }
 
 /// How often [`BUFFERS`] was taken to be changed.
@@ -5423,7 +5524,13 @@ fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
 }
 
 fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), Entry>> {
-    BUFFERS.read().unwrap_or_else(|e| e.into_inner())
+    if !buffers_timing::on() {
+        return BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+    }
+    let asked = std::time::Instant::now();
+    let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+    buffers_timing::waited(buffers_timing::READ, asked.elapsed());
+    map
 }
 
 /// A title buffer exists at `start` (`len` bytes).
@@ -5559,6 +5666,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
     }
     let mut map = buffers();
+    // (`VICTORY_BUFFERS_TIMING`) Dropped before `map` at every return.
+    let _held = buffers_timing::Held::start();
     let key = map
         .range(..=(address, usize::MAX))
         .rev()

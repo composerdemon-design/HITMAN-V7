@@ -381,7 +381,7 @@ fn wait_until_made(p: &Pending) {
         );
     }
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::PipelineWaitUs, waited.as_micros() as u64);
+    crate::copystat::pipeline_waited(waited.as_micros() as u64);
 }
 
 /// LOCAL: first uses of a character producer that was not made yet.
@@ -516,8 +516,7 @@ fn wait(p: &Pending, frame: u64) {
         }
     }
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(
-        crate::copystat::C::PipelineWaitUs,
+    crate::copystat::pipeline_waited(
         started.elapsed().as_micros() as u64,
     );
 }
