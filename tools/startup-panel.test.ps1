@@ -2,7 +2,8 @@
   Tests tools\startup-panel.ps1 with mocked progress, no game needed:
   cached, zero-work, partial (quiet hand-over), failed pipelines, the game ending
   early, another run's file, and a game that never starts.
-  A short-lived PowerShell process stands in for the game. Each case checks the
+  A short-lived PowerShell process stands in for the game; the panel is started hidden as
+  the launcher starts it, and 'cached' checks that its window is visible anyway. Each case checks the
   panel's exit code and what it showed (its -Trace lines), and keeps one picture
   per change of what it showed in -Out\<case>\.
 
@@ -32,7 +33,7 @@ function Invoke-Case([string]$name, [int]$expectExit, [string[]]$mustShow, [stri
     $game = if ($gamePid -eq 0) { Start-FakeGame $gameSeconds } else { $null }
     $watch = if ($game) { $game.Id } else { $gamePid }
     $panelArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$panel`"", '-Progress', "`"$file`"", '-GamePid', $watch,
-        '-SettleMs', 1500, '-MaxMs', 6000, '-StartTimeoutMs', $startTimeoutMs, '-Trace', "`"$trace`"", '-SnapshotDir', "`"$dir`"", '-NoTopMost')
+        '-SettleMs', 1500, '-QuietMs', 3000, '-MaxMs', 6000, '-StartTimeoutMs', $startTimeoutMs, '-Trace', "`"$trace`"", '-SnapshotDir', "`"$dir`"", '-NoTopMost')
     if ($withLog) { $panelArgs += @('-Log', "`"$log`"") }
     $p = Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList $panelArgs
     Start-Sleep -Milliseconds 1500   # the window is up and has drawn its first state
@@ -50,7 +51,7 @@ function Invoke-Case([string]$name, [int]$expectExit, [string[]]$mustShow, [stri
 }
 
 # Cached: the list is read, then everything is ready at once (cache hits).
-Invoke-Case 'cached' 0 @('Preparing shaders...', 'Waiting for the game', 'Shader warm-up complete', '100%', '1,966 / 1,966') @('failed', 'Handing over') {
+Invoke-Case 'cached' 0 @('window visible: True', 'Preparing shaders...', 'Waiting for the game', 'Shader warm-up complete', '100%', '1,966 / 1,966') @('failed', 'Handing over') {
     param($f, $id) Start-Sleep -Milliseconds 400
     Write-Progress-Line $f $id '-' 0 0 0 1 0; Start-Sleep -Milliseconds 600
     Write-Progress-Line $f $id 1966 1966 1966 0 3 0
@@ -68,7 +69,7 @@ Invoke-Case 'partial' 0 @('Preparing shaders', '37%', '1,965 / 1,966', 'Handing 
     Write-Progress-Line $f $id 1966 752 735 0 40 100; Start-Sleep -Milliseconds 500
     Write-Progress-Line $f $id 1966 1965 1500 0 300 100; Start-Sleep -Milliseconds 500
     Write-Progress-Line $f $id 1966 1965 1965 0 400 200; Start-Sleep -Milliseconds 500
-    Write-Progress-Line $f $id 1966 1965 1965 0 500 1700
+    Write-Progress-Line $f $id 1966 1965 1965 0 500 3200
 }
 
 # Failed: some listed pipelines are refused; ready alone counts toward the percentage.
@@ -96,7 +97,16 @@ Invoke-Case 'stale-file' 2 @('Preparing shaders...', 'Warm-up not started') @('%
 Invoke-Case 'none-matched' 0 @('0%', '0 / 1,966', 'Handing over to the game') @('complete', 'finished') {
     param($f, $id)
     Write-Progress-Line $f $id 1966 0 0 0 30 200; Start-Sleep -Milliseconds 500
-    Write-Progress-Line $f $id 1966 0 0 0 90 1700
+    Write-Progress-Line $f $id 1966 0 0 0 90 3200
+}
+
+# A loading pause (the 2026-12-03 03:36 start: 1,244 of 1,966 started, all made, frames shown, 22 s still): longer
+# than SettleMs but shorter than QuietMs, so the panel stays up and then shows the finished warm-up.
+Invoke-Case 'load-pause' 0 @('63%', '1,244 / 1,966', 'Shader warm-up complete', '100%') @('Handing over') {
+    param($f, $id)
+    Write-Progress-Line $f $id 1966 1244 1244 0 50 0; Start-Sleep -Milliseconds 300
+    Write-Progress-Line $f $id 1966 1244 1244 0 60 2000; Start-Sleep -Milliseconds 1500
+    Write-Progress-Line $f $id 1966 1966 1966 0 200 0
 }
 
 # A started pipeline never finishes: handed over after MaxMs (6 s here), never "complete".

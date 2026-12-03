@@ -10,6 +10,10 @@ HITMAN-V7 is a fork of VIctory for NVIDIA RTX cards (see README.md).
 ## V7.1 + warm-up, startup panel (2026-12-03)
 
 ### Added
+- **An optional launcher window** (`Launcher-V7.cmd` → `tools\HITMAN-X-Launcher.ps1`):
+  - The choices: Preload shaders, and Frame generation 2x. Play runs `Play-V7.cmd` with `fg` / `nowarmup nopanel`.
+  - Nothing is forced: `Play-V7.cmd` alone is unchanged.
+  - Steps and errors go to `%TEMP%\HITMAN-X\launcher.log`.
 - **The HITMAN-X startup panel** (`tools\startup-panel.ps1`), started by `Play-V7.cmd`. Turn it off with
   `Play-V7.cmd nopanel`.
 - **What it shows:**
@@ -27,8 +31,9 @@ HITMAN-V7 is a fork of VIctory for NVIDIA RTX cards (see README.md).
   - one line, replaced at most every 100 ms: total, started, ready, failed, frames, idle time;
   - each key is counted once;
   - nothing changes in the game when the switch is unset.
-- **Tests:** `tools\startup-panel.test.ps1` runs the panel against mocked progress in nine cases: cached, zero-work,
-  partial, failed, early exit, another run's file, nothing matched, stuck, and a game that never starts.
+- **Tests:** `tools\startup-panel.test.ps1` runs the panel against mocked progress in twelve cases: cached, zero-work,
+  partial, failed, early exit, another run's file, nothing matched, a loading pause, stuck, log fallback, no signal, and a
+  game that never starts.
 
 ## V7.1 + warm-up (2026-12-03)
 

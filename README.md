@@ -47,6 +47,15 @@ $env:VICTORY_STREAMLINE_DIR = 'C:\sdk\Streamline\bin\x64'  # optional, for DLSS
 | `Play-V7.cmd precompile` | Translates every shader into the cache, then exits. Run it once, and again after you update |
 | `Play-V7.cmd nowarmup` | Starts without the pipeline warm-up list (`early-keys.txt`), as V7.1 before |
 | `Play-V7.cmd nopanel` | Starts without the startup panel |
+| `Launcher-V7.cmd` | Optional window: tick **Preload shaders** and **Frame generation 2x**, then **Play** (runs `Play-V7.cmd` with those choices) |
+
+**Optional launcher window** (`Launcher-V7.cmd`, which opens `tools\HITMAN-X-Launcher.ps1`, plain text):
+- Two choices, remembered in `%APPDATA%\HITMAN-X\launcher.json`:
+  - Preload shaders on: the warm-up list and the startup panel. Off: `nowarmup nopanel`.
+  - Frame generation 2x on: `fg`.
+- Play runs `Play-V7.cmd` with those words in its own console window, and the launcher closes.
+- Nothing is forced: `Play-V7.cmd` alone starts the game as before.
+- Each step and any error is written to `%TEMP%\HITMAN-X\launcher.log`, and an error also shows in the window.
 
 What the launcher does:
 

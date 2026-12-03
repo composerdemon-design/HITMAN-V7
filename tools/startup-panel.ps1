@@ -15,9 +15,11 @@
   - Then the percentage and "ready / total pipelines ready" (integer percent,
     ready only: a started pipeline is not a ready one; cache hits count as ready).
   - It closes when every listed pipeline is ready or failed, or when the warm-up
-    has gone quiet with the game showing frames (the rest are made in the game
-    as they are first drawn), after MaxMs at the latest, right away when there
-    is no list, or with Hide/Esc.
+    has gone quiet with the game showing frames for QuietMs (45 s; the rest are
+    made in the game as they are first drawn), after MaxMs at the latest, right
+    away when there is no list, or with Hide/Esc. QuietMs is long on purpose: the
+    title pauses while it loads (22 s with 1,244 of 1,966 started and all made, in
+    the 2026-12-03 03:36 start), and a 10 s rule closed the panel there at 63%.
   - If the game ends first, it says so with the exit code; it never shows a
     finished warm-up that did not finish.
 
@@ -29,6 +31,7 @@ param(
     [string]$ProcessName = 'GTAVI',
     [int]$GamePid = 0,
     [int]$SettleMs = 10000,
+    [int]$QuietMs = 45000,
     [int]$StartTimeoutMs = 60000,
     [int]$MaxMs = 180000,
     [string]$Log = '',
@@ -168,7 +171,9 @@ function Update-Panel {
         # (they include a few character and scene pipelines, so this is not a count of the list).
         $state.stage = 'Preparing shaders'
         $state.count = if ($logInfo.made -gt 0) { '{0:N0} early pipelines made (list of {1:N0}; from the game log)' -f $logInfo.made, $logInfo.total } else { 'Making the {0:N0} listed pipelines' -f $logInfo.total }
-        $quietLog = $logInfo.frames -gt 0 -and $logInfo.made -gt 0 -and ((Get-Date) - $logInfo.changed).TotalMilliseconds -ge $SettleMs
+        # Quiet: SettleMs once the whole list has started, else QuietMs (the title pauses while it loads).
+        $need = if ($logInfo.made -ge $logInfo.total) { $SettleMs } else { $QuietMs }
+        $quietLog = $logInfo.frames -gt 0 -and $logInfo.made -gt 0 -and ((Get-Date) - $logInfo.changed).TotalMilliseconds -ge $need
         if ($quietLog -or $long) {
             $state.stage = 'Handing over to the game'
             $state.count += ' - the rest are made in the game'
@@ -193,9 +198,10 @@ function Update-Panel {
     }
     $state.stage = 'Preparing shaders'
     # Quiet: the game shows frames, every pipeline started so far is ready or
-    # failed, and nothing changed for SettleMs (also when no listed pipeline
-    # was created at all). Or the panel has been up for MaxMs.
-    $quiet = $frames -gt 0 -and ($ready + $failed) -ge $startedN -and $idle -ge $SettleMs
+    # failed, and nothing changed for QuietMs (also when no listed pipeline
+    # was created at all). Not SettleMs: part of the list is still to start, and
+    # the title's loading pauses are longer than that. Or the panel has been up for MaxMs.
+    $quiet = $frames -gt 0 -and ($ready + $failed) -ge $startedN -and $idle -ge $QuietMs
     if ($quiet -or $long) {
         $state.stage = 'Handing over to the game'
         $state.count += ' - the rest are made in the game'
@@ -310,7 +316,13 @@ $timer.Add_Tick({
     $form.Invalidate()
     if ($null -ne $state.closeAt -and (Get-Date) -ge $state.closeAt) { Write-Trace "closed, exit $($state.exitCode)"; $form.Close() }
 })
-$form.Add_Shown({ $timer.Start() })
+$form.Add_Shown({
+    if ($Trace) {
+        Add-Type -Namespace HitmanX -Name Win -MemberDefinition '[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);'
+        Write-Trace "window visible: $([HitmanX.Win]::IsWindowVisible($form.Handle))"
+    }
+    $timer.Start()
+})
 [void]$form.ShowDialog()
 $timer.Stop()
 # The file belongs to this start only.
