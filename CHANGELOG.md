@@ -10,9 +10,17 @@ HITMAN-V7 is a fork of VIctory for NVIDIA RTX cards (see README.md).
 ## V7.1.1 (2026-12-03)
 
 The program is built from this snapshot and is on the Releases page as `victory.exe`. The game itself runs as in V7.1 +
-warm-up: everything new below is off unless set, or is a script or a test.
+warm-up, except the crash fix for texture copies below (on; `VICTORY_COPY_THROUGH=0` turns it off): everything else new
+below is off unless set, or is a script or a test. The program was rebuilt on 2026-12-03 with that fix and one more
+counter; the version stays V7.1.1.
 
 ### Fixed
+- **A run ending with "a host command list did not close":** the game copies some textures between compressed formats
+  of different families with the same block size (BC3 into BC7), which the console does as a byte copy but Direct3D 12
+  refuses. Such a copy now goes through a buffer, bytes unchanged; every other copy is recorded as before. Seen twice
+  in play (2026-12-02 and 2026-12-03); tested with a BC3 to BC7 copy over three levels under the debug layer. In play
+  so far: no crash and no new debug-layer errors in a 4-minute run, where that copy did not come up.
+  `VICTORY_COPY_THROUGH=0`: as before.
 - **"Doesn't launch" with no reason:** a double-clicked `Play-V7.cmd` closed its window on any error. Every error now
   stays on screen until a key is pressed: no game dump found, no `victory.exe` in `target\release`, or the game ending
   with an error (its exit code is shown; send the lines above with your report). `HITMAN_NO_PAUSE=1` skips the pause.
@@ -22,7 +30,8 @@ warm-up: everything new below is off unless set, or is a script or a test.
   panel). Earlier release programs did not write it, so the panel fell back to the game's log.
 - **Diagnostics, off unless set:**
   - `VICTORY_GPU_SAMPLE`: the card's gaps between lists in sampled frames, and lists that no sum counts;
-  - `VICTORY_GAP_LOG_MS=<ms>`: logs a present that comes after a gap longer than that.
+  - `VICTORY_GAP_LOG_MS=<ms>`: logs a present that comes after a gap longer than that;
+  - `VICTORY_ALIAS_COUNT=1`: counts the game's page-mapping copies that change nothing (counts only, nothing skipped).
 - **A test** of one buffer seen at three addresses (one read-only) across a fence: what the CPU writes reaches the card,
   and what the card writes reaches every address after the fence.
 

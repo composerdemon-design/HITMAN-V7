@@ -1350,6 +1350,9 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
     let mut physical = physical();
+    if alias_count_on() {
+        alias_counted(len / PAGE, unchanged_pages(&physical, to, from, len));
+    }
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
     unmap(&mut physical, to, len);
@@ -1366,6 +1369,61 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         }
     }
     true
+}
+
+/// LOCAL (2026-12-03, measure first): with `VICTORY_ALIAS_COUNT=1`, how many
+/// of the pages [`map_alias`] unmaps and maps again already showed what they
+/// are to show. A traced 1.6 s freeze (run 04-36-57) was the title's thread in
+/// 644 waits for the process's address-space lock inside these calls' map and
+/// unmap, held by Windows' large-page rebuild (MiRebuildLargePages walking
+/// every view of our sections). Pages that change nothing would not need those
+/// calls (upstream belobug#443 skips them). Counts only; nothing is skipped.
+fn alias_count_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_ALIAS_COUNT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Pages of `[to, to + len)` that show already what `from` shows (both
+/// nothing when `from` is 0): the same page of the same section.
+fn unchanged_pages(physical: &Physical, to: usize, from: usize, len: usize) -> usize {
+    (0..len / PAGE)
+        .filter(|k| {
+            let now = physical.slice_at(to + k * PAGE);
+            let wanted = if from == 0 { None } else { physical.slice_at(from + k * PAGE) };
+            match (now, wanted) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(&a.section, &b.section) && a.index == b.index,
+                _ => false,
+            }
+        })
+        .count()
+}
+
+/// Sums for [`alias_count_on`]: calls, calls that changed nothing, pages,
+/// pages that changed nothing; a line every 5 s while calls come.
+fn alias_counted(pages: usize, unchanged: usize) {
+    static SUMS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static SAID: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    SUMS[0].fetch_add(1, Ordering::Relaxed);
+    SUMS[1].fetch_add(u64::from(pages > 0 && unchanged == pages), Ordering::Relaxed);
+    SUMS[2].fetch_add(pages as u64, Ordering::Relaxed);
+    SUMS[3].fetch_add(unchanged as u64, Ordering::Relaxed);
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let since = now - *said.get_or_insert(now);
+    if since < std::time::Duration::from_secs(5) {
+        return;
+    }
+    *said = Some(now);
+    let [calls, same_calls, pages, same_pages] = [0, 1, 2, 3].map(|i| SUMS[i].swap(0, Ordering::Relaxed));
+    tracing::info!(
+        calls,
+        same_calls,
+        pages,
+        same_pages,
+        seconds = format_args!("{:.1}", since.as_secs_f64()),
+        "page-mapping copies (VICTORY_ALIAS_COUNT): pages unmapped and mapped again that already showed the same page"
+    );
 }
 
 /// [`map_alias`] of many ranges, in order.
@@ -2323,6 +2381,18 @@ mod tests {
         assert!(map_alias(b as u64, 0, PAGE as u64));
         assert_eq!(query(b).host.State, MEM_RESERVE);
         assert!(!map_alias(b as u64, at(a, 1) as u64, PAGE as u64));
+        // The remap counter (VICTORY_ALIAS_COUNT): a page that shows what it
+        // is to show already counts; another page, or a mapped page to clear,
+        // does not; an unmapped page to clear does.
+        assert!(map_alias(b as u64, at(a, 2) as u64, PAGE as u64));
+        {
+            let physical = physical();
+            assert_eq!(unchanged_pages(&physical, b as usize, at(a, 2) as usize, PAGE), 1);
+            assert_eq!(unchanged_pages(&physical, b as usize, a as usize, PAGE), 0);
+            assert_eq!(unchanged_pages(&physical, b as usize, 0, PAGE), 0);
+            assert_eq!(unchanged_pages(&physical, at(b, 2) as usize, 0, PAGE), 1);
+        }
+        assert!(map_alias(b as u64, 0, PAGE as u64));
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
         assert_eq!(XMemIsToolsMemAvailable(), 0);
     }
