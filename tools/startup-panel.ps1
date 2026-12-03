@@ -31,6 +31,7 @@ param(
     [int]$SettleMs = 10000,
     [int]$StartTimeoutMs = 60000,
     [int]$MaxMs = 180000,
+    [string]$Log = '',
     [string]$Trace = '',
     [string]$SnapshotDir = '',
     [switch]$NoTopMost
@@ -71,6 +72,35 @@ function Read-Progress {
     }
     if ($p['v'] -ne '1') { return $null }
     return $p
+}
+
+# The game's log (-Log, its stderr file): read on from where the last call stopped.
+#   "title pipelines to start early pipelines=N"            -> the list's size
+#   "host pipelines all made ... started_early=N"           -> N early pipelines started, all made at that moment
+#   "frame presented"                                        -> the game shows frames
+$logInfo = @{ total = $null; made = 0; frames = 0; changed = (Get-Date); pos = 0L; rest = '' }
+function Read-LogProgress {
+    if (-not (Test-Path -LiteralPath $Log)) { return }
+    try {
+        $fs = [IO.File]::Open($Log, 'Open', 'Read', 'ReadWrite,Delete')
+        try {
+            if ($fs.Length -lt $logInfo.pos) { $logInfo.pos = 0L; $logInfo.rest = '' }
+            $fs.Position = $logInfo.pos
+            $buf = New-Object byte[] ([Math]::Min(4MB, $fs.Length - $logInfo.pos))
+            $n = $fs.Read($buf, 0, $buf.Length)
+            $logInfo.pos += $n
+            $text = $logInfo.rest + [Text.Encoding]::UTF8.GetString($buf, 0, $n)
+        } finally { $fs.Dispose() }
+    } catch { return }
+    $lines = $text -split "`n"
+    $logInfo.rest = $lines[-1]
+    if ($lines.Count -lt 2) { return }
+    foreach ($line in $lines[0..($lines.Count - 2)]) {
+        if ($line -match 'title pipelines to start early pipelines=(\d+)') { $logInfo.total = [int]$Matches[1]; $logInfo.changed = Get-Date }
+        elseif ($line -match 'host pipelines all made .*started_early=(\d+)') {
+            if ([int]$Matches[1] -ne $logInfo.made) { $logInfo.made = [int]$Matches[1]; $logInfo.changed = Get-Date }
+        } elseif ($logInfo.frames -eq 0 -and $line -match 'frame presented') { $logInfo.frames = 1 }
+    }
 }
 
 function Find-Game {
@@ -117,9 +147,33 @@ function Update-Panel {
             Set-Closing 2 10000; return
         }
     }
+    $long = ((Get-Date) - $started).TotalMilliseconds -ge $MaxMs
     if ($null -eq $p -or $p['total'] -eq '-') {
-        $state.stage = 'Preparing shaders...'; $state.percent = ''; $state.fraction = -1.0
-        $state.count = 'Waiting for the game to read its warm-up list'
+        # No progress line (an exe without VICTORY_STARTUP_PROGRESS): the game's own log, if given.
+        if ($Log) { Read-LogProgress }
+        $state.percent = ''; $state.fraction = -1.0
+        if ($null -eq $logInfo.total) {
+            $state.stage = 'Preparing shaders...'
+            $state.count = 'Waiting for the game to read its warm-up list'
+            if ($logInfo.frames -gt 0 -and ((Get-Date) - $started).TotalMilliseconds -ge $SettleMs + 20000) {
+                $state.stage = 'Handing over to the game'; $state.count = 'The game started without a warm-up list'
+                Set-Closing 0 1500
+            } elseif ($long) {
+                $state.stage = 'Handing over to the game'; $state.count = 'This game build reports no warm-up progress'
+                Set-Closing 0 1500
+            }
+            return
+        }
+        # From the log: the early pipelines started so far, all made at the moment of the line
+        # (they include a few character and scene pipelines, so this is not a count of the list).
+        $state.stage = 'Preparing shaders'
+        $state.count = if ($logInfo.made -gt 0) { '{0:N0} early pipelines made (list of {1:N0}; from the game log)' -f $logInfo.made, $logInfo.total } else { 'Making the {0:N0} listed pipelines' -f $logInfo.total }
+        $quietLog = $logInfo.frames -gt 0 -and $logInfo.made -gt 0 -and ((Get-Date) - $logInfo.changed).TotalMilliseconds -ge $SettleMs
+        if ($quietLog -or $long) {
+            $state.stage = 'Handing over to the game'
+            $state.count += ' - the rest are made in the game'
+            Set-Closing 0 1500
+        }
         return
     }
     $total = [int]$p['total']; $ready = [int]$p['ready']; $failed = [int]$p['failed']
@@ -142,7 +196,6 @@ function Update-Panel {
     # failed, and nothing changed for SettleMs (also when no listed pipeline
     # was created at all). Or the panel has been up for MaxMs.
     $quiet = $frames -gt 0 -and ($ready + $failed) -ge $startedN -and $idle -ge $SettleMs
-    $long = ((Get-Date) - $started).TotalMilliseconds -ge $MaxMs
     if ($quiet -or $long) {
         $state.stage = 'Handing over to the game'
         $state.count += ' - the rest are made in the game'

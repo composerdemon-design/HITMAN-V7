@@ -23,19 +23,20 @@ function Write-Progress-Line([string]$file, [int]$gamePid, $total, [int]$started
     Move-Item -LiteralPath "$file.tmp" -Destination $file -Force
 }
 
-function Invoke-Case([string]$name, [int]$expectExit, [string[]]$mustShow, [string[]]$mustNotShow, [scriptblock]$drive, [int]$gameSeconds = 30, [int]$gamePid = 0, [int]$startTimeoutMs = 60000) {
+function Invoke-Case([string]$name, [int]$expectExit, [string[]]$mustShow, [string[]]$mustNotShow, [scriptblock]$drive, [int]$gameSeconds = 30, [int]$gamePid = 0, [int]$startTimeoutMs = 60000, [switch]$withLog) {
     if ($Only -and $Only -ne $name) { return }
     $dir = Join-Path $Out $name
     if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
     New-Item -ItemType Directory -Force $dir | Out-Null
-    $file = Join-Path $dir 'progress.txt'; $trace = Join-Path $dir 'trace.txt'
+    $file = Join-Path $dir 'progress.txt'; $trace = Join-Path $dir 'trace.txt'; $log = Join-Path $dir 'victory-err.log'
     $game = if ($gamePid -eq 0) { Start-FakeGame $gameSeconds } else { $null }
     $watch = if ($game) { $game.Id } else { $gamePid }
-    $p = Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList @(
-        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$panel`"", '-Progress', "`"$file`"", '-GamePid', $watch,
+    $panelArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$panel`"", '-Progress', "`"$file`"", '-GamePid', $watch,
         '-SettleMs', 1500, '-MaxMs', 6000, '-StartTimeoutMs', $startTimeoutMs, '-Trace', "`"$trace`"", '-SnapshotDir', "`"$dir`"", '-NoTopMost')
+    if ($withLog) { $panelArgs += @('-Log', "`"$log`"") }
+    $p = Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList $panelArgs
     Start-Sleep -Milliseconds 1500   # the window is up and has drawn its first state
-    if ($drive) { & $drive $file $watch $game }
+    if ($drive) { & $drive $file $watch $game $log }
     if (-not $p.WaitForExit(30000)) { $p.Kill(); $code = 'timeout' } else { $code = $p.ExitCode }
     if ($game -and -not $game.HasExited) { $game.Kill() }
     $shown = if (Test-Path $trace) { Get-Content $trace -Raw } else { '' }
@@ -103,6 +104,20 @@ Invoke-Case 'stuck' 0 @('50%', 'Handing over to the game') @('complete', 'finish
     param($f, $id)
     Write-Progress-Line $f $id 1966 1000 983 0 30 0
 }
+
+# An exe without the progress line: the game's log lines (as the 2026-12-03 03:04 run wrote them) drive the panel.
+Invoke-Case 'log-fallback' 0 @('Preparing shaders...', 'Making the 1,966 listed pipelines', '735 early pipelines made', '1,963 early pipelines made', 'Handing over to the game') @('complete', '%') -withLog {
+    param($f, $id, $game, $log)
+    $t = '2026-12-03T00:04:11.210800Z  INFO victory_gpu::'
+    Add-Content $log "${t}loader: image mapped"; Start-Sleep -Milliseconds 400
+    Add-Content $log "${t}pipeline::library: title pipelines to start early pipelines=1966 from=early-keys.txt"
+    Add-Content $log "${t}queue: frame presented (since the last line: draws and dispatches) frame=1 draws=0"; Start-Sleep -Milliseconds 500
+    Add-Content $log "${t}pipeline::make: host pipelines all made made=729 loaded=5 started_early=735"; Start-Sleep -Milliseconds 500
+    Add-Content $log "${t}pipeline::make: host pipelines all made made=1741 loaded=221 started_early=1963"
+}
+
+# Neither a progress line nor a log: handed over after MaxMs (6 s here), not left up for the whole run.
+Invoke-Case 'no-signal' 0 @('Waiting for the game to read its warm-up list', 'This game build reports no warm-up progress') @('complete', '%') -drive $null
 
 # The game never starts.
 Invoke-Case 'not-started' 3 @('The game did not start') @('%') -gamePid 999999 -startTimeoutMs 1500 -drive $null
