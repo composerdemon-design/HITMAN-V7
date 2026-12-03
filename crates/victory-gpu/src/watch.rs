@@ -4594,6 +4594,284 @@ mod tests {
         drop_views(section, &[one, two], BLOCK);
     }
 
+    /// A small host D3D12 rig for [`one_buffer_through_three_views_and_a_fence`]:
+    /// a direct queue, a fence and buffers. `None` without a device.
+    struct Gpu {
+        device: windows::Win32::Graphics::Direct3D12::ID3D12Device,
+        queue: windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
+        allocator: windows::Win32::Graphics::Direct3D12::ID3D12CommandAllocator,
+        list: windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+        fence: windows::Win32::Graphics::Direct3D12::ID3D12Fence,
+        event: windows::Win32::Foundation::HANDLE,
+        signalled: u64,
+    }
+
+    impl Gpu {
+        fn new() -> Option<Gpu> {
+            use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+            use windows::Win32::Graphics::Direct3D12::*;
+            use windows::Win32::System::Threading::CreateEventW;
+            // SAFETY: plain object creation on a device of our own.
+            unsafe {
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+                let device = device?;
+                let queue: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                    .ok()?;
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).ok()?;
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+                let event = CreateEventW(None, false, false, None).ok()?;
+                Some(Gpu { device, queue, allocator, list, fence, event, signalled: 0 })
+            }
+        }
+
+        fn buffer(
+            &self,
+            size: u64,
+            heap: windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE,
+            flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS,
+            state: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES,
+        ) -> windows::Win32::Graphics::Direct3D12::ID3D12Resource {
+            use windows::Win32::Graphics::Direct3D12::*;
+            use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: a committed buffer on our device.
+            unsafe {
+                self.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: size,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT_UNKNOWN,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: flags,
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut out,
+                    )
+                    .unwrap();
+            }
+            out.unwrap()
+        }
+
+        /// Runs the open list, signals the fence behind it and waits for the
+        /// fence; returns the fence value seen just before the wait.
+        fn run(&mut self) -> u64 {
+            use windows::Win32::Graphics::Direct3D12::ID3D12CommandList;
+            use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+            use windows::core::Interface;
+            self.signalled += 1;
+            // SAFETY: our list, queue and fence; the allocator is reset only
+            // after the card finished what was recorded from it.
+            unsafe {
+                self.list.Close().unwrap();
+                self.queue.ExecuteCommandLists(&[Some(self.list.cast::<ID3D12CommandList>().unwrap())]);
+                self.queue.Signal(&self.fence, self.signalled).unwrap();
+                let before = self.fence.GetCompletedValue();
+                self.fence.SetEventOnCompletion(self.signalled, self.event).unwrap();
+                WaitForSingleObject(self.event, INFINITE);
+                assert!(self.fence.GetCompletedValue() >= self.signalled);
+                self.allocator.Reset().unwrap();
+                self.list.Reset(&self.allocator, None).unwrap();
+                before
+            }
+        }
+
+        /// The bytes of a read-back buffer, read on the CPU after the fence.
+        fn read(back: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, len: usize) -> Vec<u8> {
+            let mut p = std::ptr::null_mut();
+            // SAFETY: a read-back buffer of at least `len` bytes, idle on the card.
+            unsafe {
+                back.Map(0, None, Some(&mut p)).unwrap();
+                let bytes = std::slice::from_raw_parts(p as *const u8, len).to_vec();
+                back.Unmap(0, None);
+                bytes
+            }
+        }
+    }
+
+    /// A third view of the section of [`two_views`], read-only (as the title
+    /// may map one), noted as title memory.
+    fn read_only_view(section: usize, bytes: usize) -> usize {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_READ, MapViewOfFile};
+        // SAFETY: a view of a live section.
+        let view = unsafe { MapViewOfFile(section as *mut std::ffi::c_void, FILE_MAP_READ, 0, 0, bytes).Value as usize };
+        assert_ne!(view, 0);
+        crate::inplace::title_memory_view(view, bytes, section, 0);
+        view
+    }
+
+    /// Whether `at` is committed read-only memory now.
+    fn read_only(at: usize) -> bool {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery};
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READONLY
+    }
+
+    /// The visibility of one buffer the card reads and writes, that the title
+    /// shows at two read-write addresses (`a`, `b`: one section mapped twice,
+    /// as the title mapping the same pages twice does) and one read-only
+    /// address (`c`), across a fence, with known input and expected output:
+    ///
+    /// 1. CPU write -> GPU read: the title writes through `b`; the copy kept
+    ///    for `a` learns it (the guard at `a` reports the pages), the bytes
+    ///    sent up from `a` are the ones written, and the card reads them back.
+    /// 2. GPU write -> CPU read after the fence: a clear of an unordered-access
+    ///    view writes a known word on the card; read back once the fence has
+    ///    passed, put into title memory through a view of ours (not the
+    ///    title's) and told at `a` ([`landed_beside`], as a landing does): `a`,
+    ///    `b` and `c` read the card's word, and the copies kept for `b` learn
+    ///    that the page changed.
+    /// 3. The read-only view stays read-only through guards, faults and
+    ///    landings (no guard may hand the title a writable view it did not ask
+    ///    for), and the copy at `a` sees nothing written once all is told.
+    ///
+    /// Skipped without a D3D12 device.
+    #[test]
+    fn one_buffer_through_three_views_and_a_fence() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+        const LEN: usize = 4096;
+        const AT: usize = 3 * 4096; // offset of the buffer in the views
+        let Some(mut gpu) = Gpu::new() else {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        };
+        let (section, a, b) = two_views(BLOCK);
+        let c = read_only_view(section, BLOCK);
+        let page = |view: usize| (view + AT) / PAGE;
+
+        // The guard at `a` takes in the block (and every view of its pages).
+        assert!(guard(a, a + BLOCK).is_some());
+        assert_eq!(guard(a, a + BLOCK), Some(Vec::new()), "nothing written yet");
+        assert!(read_only(c), "the read-only view as the title mapped it");
+
+        // 1. CPU write -> GPU read. Known input: byte i is (i * 7 + 1) as u8.
+        let input: Vec<u8> = (0..LEN).map(|i| (i * 7 + 1) as u8).collect();
+        // SAFETY: the read-write view `b`; the guard's handler opens it.
+        unsafe { std::ptr::copy_nonoverlapping(input.as_ptr(), (b + AT) as *mut u8, LEN) };
+        assert_eq!(guard(a, a + BLOCK), Some(vec![page(a)]), "the copy at `a` learns of the write through `b`");
+        // SAFETY: committed views of the section.
+        let (at_a, at_c) = unsafe {
+            (
+                std::slice::from_raw_parts((a + AT) as *const u8, LEN).to_vec(),
+                std::slice::from_raw_parts((c + AT) as *const u8, LEN).to_vec(),
+            )
+        };
+        assert_eq!(at_a, input, "the same bytes at `a`");
+        assert_eq!(at_c, input, "the same bytes at the read-only `c`");
+        let upload = gpu.buffer(LEN as u64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let card = gpu.buffer(LEN as u64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let back = gpu.buffer(LEN as u64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        // SAFETY: an upload buffer of LEN bytes, filled from view `a`.
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::copy_nonoverlapping((a + AT) as *const u8, p as *mut u8, LEN);
+            upload.Unmap(0, None);
+            gpu.list.CopyBufferRegion(&card, 0, &upload, 0, LEN as u64);
+            gpu.list.ResourceBarrier(&[crate::host::transition(&card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            gpu.list.CopyBufferRegion(&back, 0, &card, 0, LEN as u64);
+        }
+        gpu.run();
+        assert_eq!(Gpu::read(&back, LEN), input, "the card read what the title wrote through the other view");
+
+        // 2. GPU write -> CPU read after the fence. Known output: every word 0xA5C3_0F01.
+        const WORD: u32 = 0xA5C3_0F01;
+        let written = gpu.buffer(
+            LEN as u64,
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        let back2 = gpu.buffer(LEN as u64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        // SAFETY: descriptor heaps of our own; the view names `written`.
+        unsafe {
+            let heap = |visible: bool| -> ID3D12DescriptorHeap {
+                gpu.device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 1,
+                        Flags: if visible { D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE } else { D3D12_DESCRIPTOR_HEAP_FLAG_NONE },
+                        NodeMask: 0,
+                    })
+                    .unwrap()
+            };
+            let (shown, kept) = (heap(true), heap(false));
+            let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: (LEN / 4) as u32, ..Default::default() },
+                },
+            };
+            gpu.device.CreateUnorderedAccessView(&written, None, Some(&view), shown.GetCPUDescriptorHandleForHeapStart());
+            gpu.device.CreateUnorderedAccessView(&written, None, Some(&view), kept.GetCPUDescriptorHandleForHeapStart());
+            gpu.list.SetDescriptorHeaps(&[Some(shown.clone())]);
+            gpu.list.ClearUnorderedAccessViewUint(
+                shown.GetGPUDescriptorHandleForHeapStart(),
+                kept.GetCPUDescriptorHandleForHeapStart(),
+                &written,
+                &[WORD; 4],
+                &[],
+            );
+            gpu.list.ResourceBarrier(&[crate::host::transition(
+                &written,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            gpu.list.CopyBufferRegion(&back2, 0, &written, 0, LEN as u64);
+            gpu.run();
+            drop((shown, kept));
+        }
+        let output = Gpu::read(&back2, LEN);
+        let expected: Vec<u8> = (0..LEN / 4).flat_map(|_| WORD.to_le_bytes()).collect();
+        assert_eq!(output, expected, "the card's write, read after the fence");
+        // The copies kept for `b` before the landing.
+        writes(b, b + BLOCK, true).expect("a view");
+        let (before, _) = writes(b, b + BLOCK, true).expect("a view");
+        // Put into title memory through a view of ours (not noted as the
+        // title's, so no guard of the title's sees the write), then told at `a`.
+        // SAFETY: a fresh writable view of the live section, unmapped below.
+        unsafe {
+            use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile};
+            let ours = MapViewOfFile(section as *mut std::ffi::c_void, FILE_MAP_WRITE, 0, 0, BLOCK).Value as usize;
+            assert_ne!(ours, 0);
+            std::ptr::copy_nonoverlapping(output.as_ptr(), (ours + AT) as *mut u8, LEN);
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: ours as *mut _ });
+        }
+        // The kernel pages of the landed span, as `land.rs` passes them.
+        landed_beside(&[(a + AT) / KERNEL_PAGE], &[(a + AT, LEN)]);
+        for (name, view) in [("a", a), ("b", b), ("c (read-only)", c)] {
+            // SAFETY: committed views of the section.
+            let seen = unsafe { std::slice::from_raw_parts((view + AT) as *const u8, LEN) };
+            assert_eq!(seen, &expected[..], "the card's word at view {name}");
+        }
+        let (_, told) = writes(b, b + BLOCK, true).expect("a view");
+        assert!(told.iter().any(|w| w.0 == page(b) && w.1 > before), "the copies at `b` learn of the landing: {told:?} after {before}");
+        for view in [a, b, c] {
+            assert!(landed_lately(view + AT, LEN, 1), "noted landed at every view, {view:#x}");
+        }
+
+        // 3. The read-only view stayed read-only through all of it.
+        assert!(read_only(c), "a guard handed the title a writable view of `c`");
+        drop_views(section, &[a, b, c], BLOCK);
+    }
+
     /// A view is cut in two by the runtime: until that is done, its pages
     /// count as written wherever else they are shown.
     #[test]

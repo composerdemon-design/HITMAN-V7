@@ -1574,6 +1574,10 @@ pub(crate) struct HostList {
     /// stamped (0 no, 1 barriers only, 2 with depth-twin copies).
     #[cfg(feature = "diagnostics")]
     prelude_timed: std::sync::atomic::AtomicU8,
+    /// LOCAL (2026-12-03): recorded in a sampled frame, its number there
+    /// (0 otherwise): the gaps between lists (`parts`) find its stamps by it.
+    #[cfg(feature = "diagnostics")]
+    sample_seq: std::sync::atomic::AtomicU64,
 }
 
 /// LOCAL (5967d356, ported 2026-12-03 to rank the light lists' programs): one
@@ -1606,10 +1610,27 @@ static SAMPLED_FRAME: [std::sync::atomic::AtomicU64; 2] =
 #[cfg(feature = "diagnostics")]
 pub(crate) static SAMPLED_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Whether this is a sampled frame ([`sample_every_ms`]), without choosing one.
+/// LOCAL (2026-12-03): `VICTORY_GAP_LOG_MS=<ms>` logs a line ("a present
+/// came after a gap") when the host's presents are that far apart: the
+/// freeze-triggered trace (.claude/diagnostics/capture-freeze.ps1) watches the
+/// log for it, since PresentMon keeps its CSV locked while it runs. Off
+/// without the variable.
 #[cfg(feature = "diagnostics")]
-fn in_sampled_frame() -> bool {
-    sample_every_ms() > 0 && SAMPLED_FRAME[0].load(Ordering::Relaxed) == crate::frame::current()
+fn present_gap(frame: u64) {
+    static AT: OnceLock<(u64, std::time::Instant)> = OnceLock::new();
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let &(gap, start) = AT.get_or_init(|| {
+        let gap = std::env::var("VICTORY_GAP_LOG_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        (gap, std::time::Instant::now())
+    });
+    if gap == 0 {
+        return;
+    }
+    let now = start.elapsed().as_millis() as u64 + 1;
+    let last = LAST.swap(now, Ordering::Relaxed);
+    if last != 0 && now - last >= gap {
+        tracing::warn!(gap_ms = now - last, frame, "a present came after a gap");
+    }
 }
 
 /// Whether a list reset now is recorded in a sampled frame. When the time
@@ -4992,6 +5013,8 @@ impl Host {
                 sampled: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "diagnostics")]
                 prelude_timed: std::sync::atomic::AtomicU8::new(0),
+                #[cfg(feature = "diagnostics")]
+                sample_seq: std::sync::atomic::AtomicU64::new(0),
             })
         }
     }
@@ -6679,10 +6702,15 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        #[cfg(feature = "diagnostics")]
+        let mut preluded = Vec::with_capacity(runs.len());
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude() {
+            let prelude = list.prelude();
+            #[cfg(feature = "diagnostics")]
+            preluded.push(prelude.is_some());
+            if let Some(prelude) = prelude {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -6768,7 +6796,24 @@ impl Host {
             if has_check {
                 kinds.push("submission compare");
             }
-            if let Some(stamps) = self.part_stamps(&kinds) {
+            // A submission of lists recorded in the sampled frame (the
+            // frame counter moves on before about half of them are sent).
+            let sampled = runs.iter().any(|list| list.sampled.load(Ordering::Relaxed));
+            if sampled {
+                // The lists in the order they run, each with whether a new
+                // ExecuteCommandLists call or a state prelude lies before it.
+                parts::submitted(
+                    runs.iter()
+                        .enumerate()
+                        .map(|(i, list)| parts::Ran {
+                            seq: list.sample_seq.load(Ordering::Relaxed),
+                            new_call: late && i > 0 && parts.contains(&i),
+                            prelude: preluded[i],
+                        })
+                        .collect(),
+                );
+            }
+            if let Some(stamps) = self.part_stamps(sampled, &kinds) {
                 let mut stamp = stamps.into_iter().map(Some);
                 let n = lists.len();
                 let (titles, end) = (usize::from(has_up), if has_check { n - 1 } else { n });
@@ -7450,6 +7495,26 @@ impl HostList {
         times
     }
 
+    /// The card's first and last stamp of a sampled list (its start and the
+    /// end of its close), after it ran.
+    #[cfg(feature = "diagnostics")]
+    fn bounds(&self) -> Option<(u64, u64)> {
+        let count = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len().min(NOTED as usize);
+        let (_, back) = self.stamps()?;
+        if count == 0 {
+            return None;
+        }
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a read-back buffer the finished list resolved into.
+        unsafe {
+            back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: (count + 1) * 8 }), Some(&mut data)).ok()?;
+            let stamps = std::slice::from_raw_parts(data.cast::<u64>(), count + 1);
+            let bounds = (stamps[0], stamps[count]);
+            back.Unmap(0, None);
+            (bounds.0 != 0 && bounds.1 >= bounds.0).then_some(bounds)
+        }
+    }
+
     /// The card time of the list's state prelude, stamped in a sampled frame
     /// (the top two stamps), after it ran.
     #[cfg(feature = "diagnostics")]
@@ -7591,6 +7656,9 @@ impl HostList {
                 for (ms, op) in self.slowest(frequency, usize::MAX) {
                     crate::copystat::command_sampled(&op, ms);
                 }
+                if let Some((start, end)) = self.bounds() {
+                    parts::list_ran(self.sample_seq.load(Ordering::Relaxed), start, end);
+                }
                 let kind = self.prelude_timed.swap(0, Ordering::Relaxed);
                 if kind != 0
                     && let Some(ms) = self.prelude_ms(frequency)
@@ -7599,7 +7667,9 @@ impl HostList {
                 }
             }
             self.prelude_timed.store(0, Ordering::Relaxed);
-            self.sampled.store(sampling_frame(), Ordering::Relaxed);
+            let sampled = sampling_frame();
+            self.sampled.store(sampled, Ordering::Relaxed);
+            self.sample_seq.store(if sampled { parts::next_seq() } else { 0 }, Ordering::Relaxed);
         }
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -11504,6 +11574,8 @@ impl Host {
             }
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
+            #[cfg(feature = "diagnostics")]
+            present_gap(frame);
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());

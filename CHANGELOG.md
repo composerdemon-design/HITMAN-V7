@@ -7,6 +7,25 @@ HITMAN-V7 is a fork of VIctory for NVIDIA RTX cards (see README.md).
 - "Off unless set" means the switch changes nothing until you set it.
 - Figures come from an RTX 5080 at 4K output with DLSS Quality and no frame generation, unless a line says otherwise.
 
+## V7.1.1 (2026-12-03)
+
+The program is built from this snapshot and is on the Releases page as `victory.exe`. The game itself runs as in V7.1 +
+warm-up: everything new below is off unless set, or is a script or a test.
+
+### Fixed
+- **"Doesn't launch" with no reason:** a double-clicked `Play-V7.cmd` closed its window on any error. Every error now
+  stays on screen until a key is pressed: no game dump found, no `victory.exe` in `target\release`, or the game ending
+  with an error (its exit code is shown; send the lines above with your report). `HITMAN_NO_PAUSE=1` skips the pause.
+
+### Added
+- **The startup progress line** in the program itself (`VICTORY_STARTUP_PROGRESS`, set by `Play-V7.cmd` for the
+  panel). Earlier release programs did not write it, so the panel fell back to the game's log.
+- **Diagnostics, off unless set:**
+  - `VICTORY_GPU_SAMPLE`: the card's gaps between lists in sampled frames, and lists that no sum counts;
+  - `VICTORY_GAP_LOG_MS=<ms>`: logs a present that comes after a gap longer than that.
+- **A test** of one buffer seen at three addresses (one read-only) across a fence: what the CPU writes reaches the card,
+  and what the card writes reaches every address after the fence.
+
 ## V7.1 + warm-up, startup panel (2026-12-03)
 
 ### Added

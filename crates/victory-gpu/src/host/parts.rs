@@ -10,7 +10,9 @@
 //! summed with the sampled commands as "submission send-up", "submission
 //! title-lists" and "submission compare".
 
+use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
 
 use windows::core::Interface;
 
@@ -57,11 +59,11 @@ impl Parts {
 }
 
 impl Host {
-    /// In a sampled frame, the stamp lists for a submission of parts of
+    /// For a submission of `sampled` lists, the stamp lists for its parts of
     /// `kinds`: one before the first, one between each two, one after the
     /// last. `None` otherwise.
-    pub(super) fn part_stamps(&self, kinds: &[&'static str]) -> Option<Vec<ID3D12CommandList>> {
-        if !super::in_sampled_frame() || kinds.is_empty() {
+    pub(super) fn part_stamps(&self, sampled: bool, kinds: &[&'static str]) -> Option<Vec<ID3D12CommandList>> {
+        if !sampled || kinds.is_empty() {
             return None;
         }
         let mut made = PARTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -128,5 +130,99 @@ impl Host {
                 _kept: (allocator, heap, back),
             })
         }
+    }
+}
+
+/// LOCAL (2026-12-03): the gaps between lists. In the 02:53 run the title
+/// lists' span in a submission was 47.1 ms a sampled frame and the noted
+/// intervals inside the lists 32.9 ms; each list's intervals run from its
+/// first stamp (its start) to its last (the end of its close), so the rest is
+/// between one list's end and the next one's start. For every two sampled
+/// lists that run one after the other, that gap is summed as "gap in one
+/// call", "gap across calls" (a new ExecuteCommandLists call between them,
+/// the cuts of a late submission) or "gap over a prelude" (a state prelude
+/// list between them); "gap overlap" counts a next list that started
+/// before the previous one's close ended.
+pub(super) struct Ran {
+    pub(super) seq: u64,
+    pub(super) new_call: bool,
+    pub(super) prelude: bool,
+}
+
+#[derive(Default)]
+struct Gaps {
+    /// Sampled submissions not read yet, lists in running order.
+    pending: Vec<Vec<Ran>>,
+    /// Start and end stamps of sampled lists by their number.
+    ran: HashMap<u64, (u64, u64)>,
+    frame: u64,
+}
+
+static GAPS: Mutex<Option<Gaps>> = Mutex::new(None);
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A number for a list recorded in a sampled frame.
+pub(super) fn next_seq() -> u64 {
+    SEQ.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// A sampled list has run: its first and last stamp.
+pub(super) fn list_ran(seq: u64, start: u64, end: u64) {
+    if seq == 0 {
+        return;
+    }
+    let mut gaps = GAPS.lock().unwrap_or_else(|e| e.into_inner());
+    gaps.get_or_insert_with(Gaps::default).ran.insert(seq, (start, end));
+}
+
+/// A submission with sampled lists, in running order. The submissions of
+/// the earlier sampled frame (seconds ago, their lists reset since) are
+/// read first.
+pub(super) fn submitted(order: Vec<Ran>) {
+    let mut gaps = GAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let gaps = gaps.get_or_insert_with(Gaps::default);
+    let frame = super::SAMPLED_FRAMES.load(Ordering::Relaxed);
+    if frame != gaps.frame {
+        gaps.frame = frame;
+        if let Some(host) = super::host() {
+            // SAFETY: a plain query.
+            let per_ms = unsafe { host.queue.GetTimestampFrequency() }.unwrap_or(1).max(1) as f64 / 1000.0;
+            for order in std::mem::take(&mut gaps.pending) {
+                // Lists of a stamped submission whose commands are in no sum:
+                // recorded before the sampled frame began ("uncovered
+                // unsampled"), or sampled and not read back ("uncovered
+                // unread"). The frame line's count by first word gives them
+                // a frame, against the sampled lists' "list start".
+                for ran in &order {
+                    if ran.seq == 0 {
+                        crate::copystat::command_sampled("uncovered unsampled", 0.0);
+                    } else if !gaps.ran.contains_key(&ran.seq) {
+                        crate::copystat::command_sampled("uncovered unread", 0.0);
+                    }
+                }
+                for pair in order.windows(2) {
+                    let (Some(&(_, end)), Some(&(start, _))) = (gaps.ran.get(&pair[0].seq), gaps.ran.get(&pair[1].seq)) else {
+                        continue;
+                    };
+                    let kind = if pair[1].new_call {
+                        "gap across calls"
+                    } else if pair[1].prelude {
+                        "gap over a prelude"
+                    } else {
+                        "gap in one call"
+                    };
+                    if start >= end {
+                        crate::copystat::command_sampled(kind, (start - end) as f64 / per_ms);
+                    } else {
+                        crate::copystat::command_sampled("gap overlap", (end - start) as f64 / per_ms);
+                    }
+                }
+            }
+        }
+        gaps.pending.clear();
+        gaps.ran.clear();
+    }
+    if gaps.pending.len() < 4096 {
+        gaps.pending.push(order);
     }
 }

@@ -29,7 +29,7 @@ if /i "%~1"=="fg" (
   set "panel="
 ) else (
   echo Usage: Play-V7.cmd [fg ^| nodlss] [precompile] [nowarmup] [nopanel] 1>&2
-  exit /b 2
+  goto fail
 )
 shift
 goto args
@@ -43,23 +43,24 @@ if not defined title if exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" set 
 if not defined title (
   echo No game program in "%VICTORY_GAME_DIR%". 1>&2
   echo Set VICTORY_GAME_DIR to your own dump folder, the one holding game_scarlett_master.exe or GTAVI.exe. 1>&2
-  exit /b 2
+  goto fail
 )
 
 rem The port runs as GTAVI.exe: a copy of the built victory.exe, refreshed at every start.
 set "built=%~dp0target\release\victory.exe"
 set "runner=%~dp0target\release\GTAVI.exe"
 if not exist "%built%" (
-  echo Build it first: cargo build --release --locked -p victory 1>&2
-  exit /b 2
+  echo No "%built%". Download victory.exe from the Releases page and put it there, 1>&2
+  echo or build it: cargo build --release --locked -p victory 1>&2
+  goto fail
 )
 tasklist /fi "imagename eq GTAVI.exe" 2>nul | find /i "GTAVI.exe" >nul && (
   echo The game runs already. Close it first. 1>&2
-  exit /b 2
+  goto fail
 )
 copy /y "%built%" "%runner%" >nul || (
   echo Could not copy victory.exe to "%runner%". 1>&2
-  exit /b 2
+  goto fail
 )
 
 rem Translated shaders stay in the cache (cache-v7\shaders). A compiled pipeline library is
@@ -155,4 +156,15 @@ start "" powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File
 
 echo Starting "%title%" as GTAVI.exe: V7.1 + warm-up, Series X, %mode%.
 "%runner%" run "%title%" --console series-x --execute
-exit /b %errorlevel%
+set "code=%errorlevel%"
+if "%code%"=="0" exit /b 0
+echo The game ended with code %code%. Send the lines above with your report. 1>&2
+goto fail_code
+
+rem An error stays on screen: a double-clicked window would otherwise close at once and
+rem take the message with it. HITMAN_NO_PAUSE=1 skips the pause.
+:fail
+set "code=2"
+:fail_code
+if not defined HITMAN_NO_PAUSE pause
+exit /b %code%

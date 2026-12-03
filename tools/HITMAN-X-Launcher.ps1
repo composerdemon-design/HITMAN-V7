@@ -134,7 +134,7 @@ function Invoke-Start {
         $what = ('Play-V7.cmd ' + ($kitArgs -join ' ')).Trim()
         if ($DryRun) { Write-Output "would run: $what"; Write-Log "dry run, would run: $what"; $form.Close(); return }
         Write-Log "running $what"
-        $p = Start-Process cmd.exe -WorkingDirectory $root -PassThru -ArgumentList ('/c ""' + $kitCmd + '" ' + ($kitArgs -join ' ') + ' || pause"')
+        $p = Start-Process cmd.exe -WorkingDirectory $root -PassThru -ArgumentList ('/c ""' + $kitCmd + '" ' + ($kitArgs -join ' ') + '"')
         Write-Log "Play-V7.cmd started, cmd pid $($p.Id)"
         Write-Log 'launcher closes'
         $form.Close(); return
